@@ -10,7 +10,6 @@
     - [Autowentylacja](#autowentylacja)
     - [Kompensacja temperatury wewnętrznej urządzeń bazowych](#kompensacja-temperatury-wewnętrznej-urządzeń-bazowych)
   - [Funkcje specyficzne](#funkcje-specyficzne)
-  - [Śledzenie zmian temperatury bazowej](#śledzenie-zmian-temperatury-bazowej)
 
 ## Wymagania wstępne
 
@@ -107,20 +106,14 @@ Funkcje wymagające konfiguracji dla tego typu termostatu to:
 > 1. AutoSTART/autoSTOP: Automatyczne uruchamianie i zatrzymywanie termostatu na podstawie prognoz użytkowania. Opis znajduje się [tutaj](feature-auto-start-stop.md).
 > 2. Jeśli wybrano regulację zaworu, konfiguracja algorytmu TPI jest dostępna z poziomu menu (patrz: [Algorytmy](algorithms.md)).
 > 3. Jeśli wybrano regulację zaworu, możesz ustawić termostat w tryb uśpienia. Tryb uśpienia jest specyficzny dla tego typu termostatu i pozwala wyłączyć go, pozostawiając zawór całkowicie otwarty (100%). Istnieją dwa sposoby aktywacji trybu uśpienia:
->    1. za pomocą [karty VTherm UI Card](additions.md#versatile-thermostat-ui-card), naciskając przycisk trybu 'Zzz',
->    2. wywołując akcję o nazwie `service_set_hvac_mode_sleep`. Zobacz [Akcje](reference.md#actions-services)
+>
+>    > [!NOTE]
+>    > Tryb uśpienia (`sleep` / `Zzz`) wymaga karty kompatybilnej z Versatile Thermostat, takiej jak [Versatile Thermostat UI Card](additions.md#karta-versatile-thermostat-ui-card). Domyślna karta termostatu (climate) Home Assistant nie jest obsługiwana: wyświetla `sleep` w `hvac_modes`, ale nie pozwala go wybrać (`climate.set_hvac_mode` odrzuca `sleep`, który nie jest standardowym `HVACMode` HA).
+>
+>    1. za pomocą [karty VTherm UI Card](additions.md#karta-versatile-thermostat-ui-card), naciskając przycisk trybu 'Zzz',
+>    2. wywołując akcję o nazwie `service_set_hvac_mode_sleep`. Zobacz [Akcje](reference.md#akcje-usługi)
 
 ## Śledzenie zmian temperatury bazowej
 
-Niektórzy użytkownicy chcą nadal korzystać ze swojego urządzenia, jak dotychczas (bez _VTherm_). Na przykład, mogą chcieć użyć przewodu sterującego z diodą do _PAC_ lub obrócić pokrętło w _TRV_.
-W takim przypadku do urządzenia _VTherm_ dodano sensor "Śledzenie zmiany temperatury bazowej”:
-
-![Track temperature changes](images/entity-follow-under-temp-change.png)
-
-Gdy ta opcja jest aktywna, wszystkie zmiany temperatury lub stanu dokonane bezpośrednio na sterowanym urządzeniu są odzwierciedlane w termostacie VTherm.
-
-**Uważaj** — jeśli korzystasz z tej funkcji, Twoje urządzenie jest sterowane na dwa sposoby: przez termostat _VTherm_ oraz bezpośrednio przez Ciebie. Polecenia mogą się wzajemnie wykluczać, co może prowadzić do niejednoznaczności aktualnego stanu urządzenia.
-Termostat _VTherm_ posiada mechanizm opóźnienia, który zapobiega zapętleniom: użytkownik ustawia żądaną wartość, termostat _VTherm_ ją przechwytuje i odpowiednio zmienia wartość. To opóźnienie może powodować zignorowanie zmiany dokonanej bezpośrednio na urządzeniu, jeśli nastąpi w zbyt krótkim czasie.
-
-Niektóre urządzenia (np. Daikin) zmieniają stan samodzielnie. Jeśli zaznaczono tę opcję, może to spowodować wyłączenie termostatu _VTherm_, mimo że nie było to zamierzone. Dlatego lepiej jej nie używać — generuje to wiele niejasności i niepotrzebnych zapytań o wsparcie techniczne.
-
+> [!IMPORTANT]
+> Wtyczka [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes) śledzi zmiany temperatury urządzenia bazowego. Dodaje przełącznik do każdego termostatu `over_climate`, który ma własne ustawienia wtyczki lub korzysta z jej ustawień globalnych. Ustawienia globalne określają wartości domyślne i nie mają wspólnego przełącznika.

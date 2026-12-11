@@ -1,38 +1,44 @@
 # Některé důležité doplňky
 
+Další doplňky pro _VTherm_ najdete v [katalogu pluginů](https://www.versatile-thermostat.org/en/plugins/).
+
 - [Některé důležité doplňky](#některé-důležité-doplňky)
+  - [VTherm Dashboard (téměř povinný)](#vtherm-dashboard-téměř-povinný)
+  - [Holm Climate Card (doporučeno)](#holm-climate-card-doporučeno)
   - [Karta Versatile Thermostat UI](#karta-versatile-thermostat-ui)
-  - [Komponenta Scheduler!](#komponenta-scheduler)
+  - [Grafický plánovač](#grafický-plánovač)
   - [Regulační křivky s Plotly pro doladění vašeho termostatu](#regulační-křivky-s-plotly-pro-doladění-vašeho-termostatu)
   - [Oznámení událostí s AppDaemon NOTIFIER](#oznámení-událostí-s-appdaemon-notifier)
+
+## VTherm Dashboard (téměř povinný)
+
+[VTherm Dashboard](https://www.versatile-thermostat.org/en/plugins/#bontiv/vtherm_dashboard) přidává do postranního menu Home Assistant stránku Versatile Thermostat. Soustřeďuje na jedno místo to, co je jinak rozptýleno mezi entitami, jejich atributy a obrazovkami konfigurace.
+
+Co přináší:
+
+- **Přehled celé domácnosti**: centrální režim, počet termostatů topících, v klidu, vypnutých nebo nedostupných, upozornění, centrální kotel a výkon, který je od něj požadován.
+- **Všechny termostaty na jednom místě**: seznam podle podlaží, podle místnosti nebo podle názvu. Každý termostat otevře detailní pohled: teplota a žádaná hodnota, režim a akce, upozornění, podíl topení a cyklus, ventil, předvolba, bezpečnost, zámek, podřízená zařízení, energie...
+- **Celá konfigurace s náhledem jejího účinku**: každá část konfigurace _VTherm_ má vlastní stránku. Změny zůstávají v konceptu, dokud je neuložíte, a část používající centrální konfiguraci zobrazuje její hodnoty s odkazem pro jejich změnu. Panel ukazuje, co by _VTherm_ s těmito nastaveními udělal (podíl topení nyní nebo přehrání posledních 24 hodin či 7 dnů), než se cokoli uloží.
+- **Centralizovaná konfigurace všech pluginů**: VTherm Dashboard umožňuje konfigurovat termostaty a pluginy ekosystému _VTherm_ na stejném místě, místo procházení každé samostatné obrazovky konfigurace.
+
+VTherm Dashboard je **téměř povinný**: záměrem je, aby nahradil současný konfigurační postup (ConfigFlow). Konfigurace probíhá v dashboardu, s tímto náhledem účinku nastavení, namísto postupných průvodců Home Assistant.
+
+## Holm Climate Card (doporučeno)
+
+[Holm Climate Card](https://www.versatile-thermostat.org/en/plugins/#kaaribou/climate-card-holm) je karta dashboardu kompatibilní s _VTherm_.
+
+Integrace [SmartPI](https://www.versatile-thermostat.org/en/plugins/#kipk/vtherm_smartpi) je také uvedena v katalogu pluginů.
 
 ## Karta Versatile Thermostat UI
 Vyhrazená karta pro Versatile Thermostat byla vyvinuta (založená na Better Thermostat). Je k dispozici zde: [Versatile Thermostat UI Card](https://github.com/jmcollin78/versatile-thermostat-ui-card) a nabízí moderní pohled na všechny stavy VTherm:
 
 ![image](https://github.com/jmcollin78/versatile-thermostat-ui-card/blob/master/assets/1.png?raw=true)
 
-## Komponenta Scheduler!
+Karta kompatibilní s _VTherm_, jako je tato, je nutná pro použití režimu spánku (`Zzz`): výchozí karta termostatu (climate) Home Assistant `sleep` sice v `hvac_modes` uvádí, ale nelze jej vybrat.
 
-Pro co nejlepší využití Versatile Thermostatu doporučuji jej používat s [Scheduler Component](https://github.com/nielsfaber/scheduler-component). Komponenta scheduler poskytuje plánování klimatizace založené na předdefinovaných režimech. Zatímco tato funkce je u generického termostatu poněkud omezená, stává se velmi výkonnou ve spojení s Versatile Thermostatem.
+## Grafický plánovač
 
-Za předpokladu, že máte nainstalované jak Versatile Thermostat, tak Scheduler Component, zde je příklad:
-
-V Scheduleru přidejte plán:
-
-![image](https://user-images.githubusercontent.com/1717155/119146454-ee1a9d80-ba4a-11eb-80ae-3074c3511830.png)
-
-Vyberte skupinu "Climate", vyberte jednu (nebo více) entit, zvolte "MAKE SCHEME" a klikněte na další:
-(Můžete také zvolit "SET PRESET", ale preferuji "MAKE SCHEME".)
-
-![image](https://user-images.githubusercontent.com/1717155/119147210-aa746380-ba4b-11eb-8def-479a741c0ba7.png)
-
-Definujte své schéma režimu a uložte:
-
-![image](https://user-images.githubusercontent.com/1717155/119147784-2f5f7d00-ba4c-11eb-9de4-5e62ff5e71a8.png)
-
-V tomto příkladu nastavuji ECO režim během noci a když nikdo není doma během dne, BOOST ráno a COMFORT večer.
-
-Doufám, že tento příklad pomůže; neváhejte se podělit o svou zpětnou vazbu!
+[Grafický plánovač ha-chauffage](https://www.versatile-thermostat.org/en/plugins/#armellarcier/ha-chauffage) umožňuje vytvářet týdenní plány pro _VTherm_ pomocí vizuální karty Lovelace.
 
 ## Regulační křivky s Plotly pro doladění vašeho termostatu
 Můžete získat křivku podobnou té ukázané v [některé výsledky](#some-results) pomocí konfigurace grafu Plotly využitím vlastních atributů termostatu popsaných [zde](#custom-attributes):
@@ -177,7 +183,7 @@ action:
                 trigger.event.data.type }} Délestage
               message: >-
                 Le radiateur {{ trigger.event.data.name }} est passé en {{
-                trigger.event.data.type }} délestage car la puissance max est
+                trigger.event.data.type }} délestage car la puissance max je
                 dépassée.\n{{ trigger.event.data }}
               callback:
                 - title: Stopper chauffage

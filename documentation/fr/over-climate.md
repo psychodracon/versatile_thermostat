@@ -7,12 +7,15 @@
     - [Le mode AC](#le-mode-ac)
     - [La synchronisation de la température interne des sous-jacents](#la-synchronisation-de-la-température-interne-des-sous-jacents)
     - [L'auto-régulation](#lauto-régulation)
+    - [Démarrage de la régulation par vanne avec des degrés sans retour](#démarrage-de-la-régulation-par-vanne-avec-des-degrés-sans-retour)
     - [L'auto-ventilation (auto-fan)](#lauto-ventilation-auto-fan)
     - [Compenser la température interne du sous-jacent](#compenser-la-température-interne-du-sous-jacent)
   - [Fonctions spécifiques](#fonctions-spécifiques)
-  - [Suivre les changements de température du sous-jacent](#suivre-les-changements-de-température-du-sous-jacent)
+  - [Étape suivante](#étape-suivante)
 
 ## Pré-requis
+
+Les équipements pilotables par un _VTherm_ `over_climate` (climatisations, PAC, TRV...) sont listés dans le [catalogue des matériels](https://www.versatile-thermostat.org/fr/devices/?type=climate), et les vannes thermostatiques dans le [catalogue des TRV](https://www.versatile-thermostat.org/fr/devices/?type=trv).
 
 L'installation doit ressembler à ça :
 
@@ -76,7 +79,7 @@ Si votre équipement ne comprend pas le mode Turbo, le mode `Forte` sera utilis�
 Une fois l'écart de température redevenu faible, la ventilation se mettra dans un mode "normal" qui dépend de votre équipement à savoir (dans l'ordre) : `Silence (mute ou quiet)`, `Auto (auto)`, `Faible (low)`. La première valeur qui est possible pour votre équipement sera choisie.
 
 > ![Astuce](images/tips.png) _*Plugin externe*_
-> Une version enrichie de l'auto-fan est disponible sous forme de plugin externe. Ce plugin offre des possibilités de configuration supplémentaires et une gestion plus fine de la ventilation automatique. Consultez la page [plugins](https://www.versatile-thermostat.org/fr/plugins/) pour découvrir ce plugin.
+> Une version enrichie de l'auto-fan est disponible sous forme de plugin externe. Ce plugin offre des possibilités de configuration supplémentaires et une gestion plus fine de la ventilation automatique. Consultez la page [plugins](https://www.versatile-thermostat.org/fr/plugins/#jmcollin78/vtherm_auto_fan_extended) pour découvrir ce plugin.
 
 ### Compenser la température interne du sous-jacent
 
@@ -114,19 +117,19 @@ Les fonctions spécifiques qui nécessite un paramétrage à ce type de VTherm s
 1. l'auto-start/stop : arrêt et démarrage automatique du _VTherm selon la prévision d'usage. Elle est décrite ici fonction [auto-start/sop](feature-auto-start-stop.md),
 2. si la régulation par vanne est choisie, le paramétrage de l'algo TPI est accessible depuis le menu. cf ([algorithmes](algorithms.md))
 3. si la régulation par vanne est choisie, vous pouvez mettre le _VTherm_ en mode dormant (sleep). Le mode dormant est un mode réservé à ce type de thermostat qui permet de couper le _VTherm_ tout en maintenant la vanne totalement 100% ouverte. Pour appliquer le mode dormant vous avez 2 moyens :
+
+   > [!NOTE]
+   > Le mode dormant (`sleep` / `Zzz`) nécessite une carte compatible avec Versatile Thermostat, comme la [Versatile Thermostat UI Card](additions.md#versatile-thermostat-ui-card). La carte thermostat par défaut de Home Assistant n'est pas supportée : elle liste `sleep` dans `hvac_modes` mais ne peut pas le sélectionner (`climate.set_hvac_mode` rejette `sleep`, qui n'est pas un `HVACMode` standard de HA).
+
    1. soit avec la [VTherm UI Card](additions.md#versatile-thermostat-ui-card) en appuyant sur le bouton du mode 'Zzz',
    2. soit en appelant une action nommée `service_set_hvac_mode_sleep`. Cf. [Actions](reference.md#actions-services)
 
 ## Suivre les changements de température du sous-jacent
 
-Certains utilisateurs veulent continuer à utiliser leur équipement comme avant (sans _VTherm_). Par exemple vous pouvez vouloir utiliser la télécommande de votre _PAC_ ou tourner le bouton de votre _TRV_.
-Si vous êtes dans ce cas, une entité a été ajoutée dans l'appareil _VTherm_ nommée `Follow underlying temp changes` :
+> [!IMPORTANT]
+> Le plugin [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/fr/plugins/#jmcollin78/vtherm_follow_device_changes) assure le suivi des changements de température du sous-jacent. Il ajoute un interrupteur à chaque thermostat `over_climate` qui dispose de réglages spécifiques ou auquel s’appliquent les réglages globaux du plugin. Les réglages globaux fournissent les valeurs par défaut, sans interrupteur d’activation globale.
 
-![Suivre les changements de température](images/entity-follow-under-temp-change.png)
+## Étape suivante
 
-Lorsque cette entité est 'On', tous les changements de température ou d'état faits directement sur l'équipement sous-jacents sont répercutés sur le _VTherm_.
-
-Attention, si vous utilisez cette fonction, votre équipement est maintenant contrôlé par 2 moyens : _VTherm_ et par vous même directement. Les ordres peuvent être contradictoires et cela peut induire une incompréhension sur l'état de l'équipement. _VTherm_ est équipé d'un mécanisme de temporisation qui évite les boucles : l'utilisateur donne une consigne qui est captée par _VTherm_ qui change la consigne, ... Cette temporisation peut faire que le changement fait directement sur l'équipement est ignoré si ces changements sont trop rapprochés dans le temps.
-
-Certains équipements (Daikin par exemple), changent d'état tout seul. Si la case est cochée, cela peut éteindre le _VTherm_ alors que ce n'est pas ce que vous souhaitiez.
-C'est pour ça qu'il est préférable de ne pas l'utiliser. Cela génère beaucoup d'incompréhensions et de nombreuses demandes de support.
+- Avec l'auto-régulation par contrôle direct de la vanne : configurez la [régulation par vanne](self-regulation.md#auto-régulation-par-contrôle-direct-de-la-vanne), puis les [coefficients du TPI](algorithms.md#configurez-les-coefficients-de-lalgorithme-tpi).
+- Sans contrôle direct de la vanne : réglez si besoin l'[auto-régulation](self-regulation.md#autres-auto-régulation), puis passez aux [presets](feature-presets.md) (menu « Pre-réglages »).

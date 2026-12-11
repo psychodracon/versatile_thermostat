@@ -1,49 +1,53 @@
 # Quelques compléments indispensables
 
+De nombreux compléments pour _VTherm_ (cartes pour les tableaux de bord, planificateurs, algorithmes, aides pour les équipements...) sont listés dans le [catalogue des plugins](https://www.versatile-thermostat.org/en/plugins/) du site, avec leur niveau de certification. Cette page en présente quelques exemples d'utilisation.
+
 - [Quelques compléments indispensables](#quelques-compléments-indispensables)
+  - [VTherm Dashboard (quasiment indispensable)](#vtherm-dashboard-quasiment-indispensable)
+  - [Holm Climate Card (recommandé)](#holm-climate-card-recommandé)
   - [Versatile Thermostat UI Card](#versatile-thermostat-ui-card)
-  - [Composant Scheduler !](#composant-scheduler-)
+  - [Un planificateur graphique (recommandé)](#un-planificateur-graphique-recommandé)
   - [Courbes de régulattion avec Plotly](#courbes-de-régulattion-avec-plotly)
-  - [Courbes de régulation avec Apex-charts (merci @gael1980)](#courbes-de-régulation-avec-apex-charts-merci-gael1980)
   - [Les notification avec l'AappDaemon NOTIFIER](#les-notification-avec-laappdaemon-notifier)
   - [Une très belle carte (merci @Jeffodilo)](#une-très-belle-carte-merci-jeffodilo)
   - [Température intérieure ressentie et effet "Froid humide" (merci à @nicola-spreafico)](#température-intérieure-ressentie-et-effet-froid-humide-merci-à-nicola-spreafico)
   - [Une intégration complémentaire pour anticiper les changements de consigne (merci à @RastaChaum)](#une-intégration-complémentaire-pour-anticiper-les-changements-de-consigne-merci-à-rastachaum)
 
 
+## VTherm Dashboard (quasiment indispensable)
+
+[VTherm Dashboard](https://www.versatile-thermostat.org/fr/plugins/#bontiv/vtherm_dashboard) ajoute une page Versatile Thermostat au menu latéral de Home Assistant. Elle réunit au même endroit ce qui est sinon dispersé entre les entités, leurs attributs et les écrans de configuration.
+
+Ses apports :
+
+- **Une vue d'ensemble du logement** : mode central, nombre de thermostats en chauffe, au repos, éteints ou indisponibles, alertes, chaudière centrale et puissance qui lui est demandée.
+- **Tous les thermostats d'un coup d'œil** : liste par étage, par pièce ou par nom. Chaque thermostat s'ouvre sur une vue détaillée : température et consigne, mode et action, alertes, part de chauffe et cycle, vanne, pré-réglage, sécurité, verrouillage, équipements sous-jacents, énergie...
+- **Toute la configuration, avec un aperçu de son effet** : chaque section de la configuration de _VTherm_ a sa propre page. Les modifications restent dans un brouillon jusqu'à l'enregistrement, et une section en configuration centrale affiche ses valeurs avec un lien pour les modifier. Un panneau montre ce que ferait _VTherm_ avec ces réglages (part de chauffe maintenant, ou un rejeu des dernières 24 heures ou des 7 derniers jours) avant d'enregistrer quoi que ce soit.
+- **La centralisation de la configuration de tous les plugins** : VTherm Dashboard permet de configurer au même endroit les thermostats et les plugins de l'écosystème _VTherm_, au lieu de passer par chaque écran de configuration séparé.
+
+VTherm Dashboard est **quasiment obligatoire** : l'idée est qu'il remplace à terme le parcours de configuration (ConfigFlow) actuel. La configuration se fait dans le tableau de bord, avec cet aperçu de l'effet des réglages, plutôt que dans les assistants successifs de Home Assistant.
+
+## Holm Climate Card (recommandé)
+
+La [Holm Climate Card](https://www.versatile-thermostat.org/en/plugins/#kaaribou/climate-card-holm) est une carte de tableau de bord compatible avec _VTherm_.
+
+L'[intégration SmartPI](https://www.versatile-thermostat.org/en/plugins/#kipk/vtherm_smartpi) est également répertoriée dans le catalogue des plugins.
+
 ## Versatile Thermostat UI Card
 Une carte spéciale pour le Versatile Thermostat a été développée (sur la base du Better Thermostat). Elle est dispo ici [Versatile Thermostat UI Card](https://github.com/jmcollin78/versatile-thermostat-ui-card) et propose une vision moderne de tous les status du VTherm :
 
 ![image](https://github.com/jmcollin78/versatile-thermostat-ui-card/blob/master/assets/1.png?raw=true)
 
-## Composant Scheduler !
+D'autres cartes compatibles avec _VTherm_, comme Equinox, sont listées dans le [catalogue des plugins](https://www.versatile-thermostat.org/fr/plugins/?family=interface).
 
-Afin de profiter de toute la puissance du Versatile Thermostat, je vous invite à l'utiliser avec https://github.com/nielsfaber/scheduler-component
-En effet, le composant Scheduler propose une gestion de la base climatique sur les modes prédéfinis. Cette fonctionnalité a un intérêt limité avec le thermostat générique mais elle devient très puissante avec le Versatile Thermostat :
+Une carte compatible avec _VTherm_, comme celle-ci, est nécessaire pour utiliser le mode sommeil (dormant, `Zzz`) : la carte thermostat par défaut de Home Assistant liste `sleep` dans `hvac_modes` mais ne peut pas le sélectionner.
 
-À partir d'ici, je suppose que vous avez installé Versatile Thermostat et Scheduler Component.
+## Un planificateur graphique (recommandé)
 
-Dans Scheduler, ajoutez un planning :
-
-![image](https://user-images.githubusercontent.com/1717155/119146454-ee1a9d80-ba4a-11eb-80ae-3074c3511830.png)
-
-Choisissez le groupe "climat", choisissez une (ou plusieurs) entité(s), sélectionnez "MAKE SCHEME" et cliquez sur suivant :
-(il est possible de choisir "SET PRESET", mais je préfère utiliser "MAKE SCHEME")
-
-![image](https://user-images.githubusercontent.com/1717155/119147210-aa746380-ba4b-11eb-8def-479a741c0ba7.png)
-
-Définissez votre schéma de mode et enregistrez :
-
-
-![image](https://user-images.githubusercontent.com/1717155/119147784-2f5f7d00-ba4c-11eb-9de4-5e62ff5e71a8.png)
-
-Dans cet exemple, j'ai réglé le mode ECO pendant la nuit et le jour lorsqu'il n'y a personne à la maison, BOOST le matin et CONFORT le soir.
-
-
-J'espère que cet exemple vous aidera, n'hésitez pas à me faire part de vos retours !
+Pour programmer vos _VTherm_ sur la semaine, le complément recommandé est le [planificateur graphique](https://www.versatile-thermostat.org/en/plugins/#armellarcier/ha-chauffage) (projet indépendant). Il permet de créer plusieurs programmations hebdomadaires (Normal, Télétravail, Vacances...) avec une carte Lovelace visuelle où l'on fait glisser les plages horaires. Une consigne modifiée à la main devient temporaire, puis le thermostat revient à sa programmation.
 
 ## Courbes de régulattion avec Plotly
-Vous pouvez obtenir une courbe comme celle présentée dans [some results](../../README-fr.md#quelques-résultats) avec une sorte de configuration de graphique Plotly uniquement en utilisant les attributs personnalisés du thermostat décrits [ici](reference.md#attributs-personnalisés) :
+Vous pouvez obtenir des courbes comme celles de l'exemple présenté à la fin de cette section avec une sorte de configuration de graphique Plotly uniquement en utilisant les attributs personnalisés du thermostat décrits [ici](reference.md#attributs-personnalisés) :
 
 Remplacez les valeurs entre [[ ]] par les votres.
 <details>
@@ -127,10 +131,9 @@ Exemple de courbes obtenues avec Plotly :
 
 ![image](images/plotly-curves.png)
 
-## Courbes de régulation avec Apex-charts (merci @gael1980)
-Apex chart permet l'affiche de courbes de régulation. @Gael1980 nous donne un bel exemple [ici](https://github.com/jmcollin78/versatile_thermostat/discussions/1239).
+Pour explorer l'historique de n'importe quelle entité et de ses attributs sans configurer de carte, vous pouvez aussi utiliser [HA Entity Explorer](https://www.versatile-thermostat.org/fr/plugins/#KipK/ha_entity_explorer).
 
-![Apex chart by Gael1980](../../images/apex-chart-by-gael1980.png)
+L'[analyseur de logs](https://www.versatile-thermostat.org/fr/debugger/) du site trace aussi les températures, modes et presets d'un _VTherm_ à partir d'un fichier de log, sans aucune configuration dans Home Assistant (cf. [collecteur de logs](feature-logs-collector.md)).
 
 ## Les notification avec l'AappDaemon NOTIFIER
 Cette automatisation utilise l'excellente App Daemon nommée NOTIFIER développée par Horizon Domotique que vous trouverez en démonstration [ici](https://www.youtube.com/watch?v=chJylIK0ASo&ab_channel=HorizonDomotique) et le code est [ici](https://github.com/jlpouffier/home-assistant-config/blob/master/appdaemon/apps/notifier.py). Elle permet de notifier les utilisateurs du logement lorsqu'un des évènements touchant à la sécurité survient sur un des Versatile Thermostats.

@@ -2,7 +2,11 @@
 
 # pylint: disable=line-too-long
 
+import math
+import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 from homeassistant.core import (
@@ -22,6 +26,8 @@ from .vtherm_preset import VThermPreset
 
 
 _LOGGER = get_vtherm_logger(__name__)
+
+MAX_PRESET_EXPIRATION_HOLD_SEC = 30.0
 
 
 class FeatureTimedPresetManager(BaseFeatureManager):
@@ -46,12 +52,21 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         self._original_preset: VThermPreset | None = None
         self._timed_preset_end_time: datetime | None = None
         self._cancel_timer: Any | None = None
+        self._expiration_paused: bool = False
+        # Generic expiration holds: token -> (origin, cancel callback of the hold limit timer)
+        self._expiration_holds: dict[str, tuple[str, Any]] = {}
         self._manual_override_duration_min: int = 0
         # Manual override: a timed preset of NONE started by a manual temperature change
         self._is_manual_override: bool = False
         # The regular timed preset interrupted by the manual override, to resume it at the end
         self._resume_preset: VThermPreset | None = None
         self._resume_end_time: datetime | None = None
+        # Awaited before an expiration ends the timed preset
+        self._expiration_notifier: Callable[[], Awaitable[None]] | None = None
+
+    def set_expiration_notifier(self, notifier: Callable[[], Awaitable[None]] | None) -> None:
+        """Set the coroutine function awaited before an expiration ends the timed preset."""
+        self._expiration_notifier = notifier
 
     @overrides
     def post_init(self, entry_infos: ConfigData):
@@ -69,6 +84,7 @@ class FeatureTimedPresetManager(BaseFeatureManager):
     def stop_listening(self):
         """Stop listening and remove the eventual timer still running"""
         self._cancel_timed_preset_timer()
+        self._clear_expiration_holds()
         super().stop_listening()
 
     @callback
@@ -135,6 +151,9 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         if not self._is_timed_preset_active:
             return False
 
+        if self._is_expiration_held:
+            return True
+
         # Check if the timer has expired (safety check in case timer callback failed)
         if self._timed_preset_end_time and self._vtherm.now >= self._timed_preset_end_time:
             _LOGGER.debug("%s - timed preset has expired (safety check)", self)
@@ -176,7 +195,17 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         await self._activate_timed_preset(preset, self._vtherm.now + timedelta(minutes=duration_minutes), duration_minutes)
         return True
 
-    async def start_manual_override(self, previous_preset: VThermPreset | None) -> bool:
+    def can_start_manual_override(self, previous_preset: VThermPreset | None) -> bool:
+        """Return True if a manual change from previous_preset would start a manual override.
+
+        Args:
+            previous_preset: The requested preset before the manual change
+        """
+        if self._manual_override_duration_min <= 0:
+            return False
+        return self._is_timed_preset_active or (previous_preset is not None and previous_preset != VThermPreset.NONE)
+
+    async def start_manual_override(self, previous_preset: VThermPreset | None, command_cause: str | None = None) -> bool:
         """Start a manual override after a manual temperature change.
 
         The manual override is a timed preset of NONE which reverts to the previous preset
@@ -184,17 +213,15 @@ class FeatureTimedPresetManager(BaseFeatureManager):
 
         Args:
             previous_preset: The requested preset before the manual change
+            command_cause: The cause given to the VTherm state update (e.g. an underlying setpoint change)
 
         Returns:
             True if the manual override was started, False if it is disabled or there is nothing to revert to
         """
+        if not self.can_start_manual_override(previous_preset):
+            return False
+
         duration_minutes = self._manual_override_duration_min
-        if duration_minutes <= 0:
-            return False
-
-        if not self._is_timed_preset_active and (previous_preset is None or previous_preset == VThermPreset.NONE):
-            return False
-
         self._cancel_timed_preset_timer()
 
         if not self._is_timed_preset_active:
@@ -206,14 +233,16 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         # else a manual override is already active: keep the original preset and the resume record
 
         self._is_manual_override = True
-        await self._activate_timed_preset(VThermPreset.NONE, self._vtherm.now + timedelta(minutes=duration_minutes), duration_minutes)
+        await self._activate_timed_preset(VThermPreset.NONE, self._vtherm.now + timedelta(minutes=duration_minutes), duration_minutes, command_cause)
         return True
 
-    async def _activate_timed_preset(self, preset: VThermPreset, end_time: datetime, duration_minutes: float):
+    async def _activate_timed_preset(self, preset: VThermPreset, end_time: datetime, duration_minutes: float, command_cause: str | None = None):
         """Activate the timed preset until end_time, schedule its end and update the VTherm"""
         self._timed_preset = preset
         self._timed_preset_end_time = end_time
         self._is_timed_preset_active = True
+        # A new timer is scheduled below: an expiration paused by a pending underlying setpoint no longer applies
+        self._expiration_paused = False
 
         # Keep requested_state aligned with the timed preset while it is active so
         # state recalculation uses the forced preset even if HVAC is currently off.
@@ -248,7 +277,7 @@ class FeatureTimedPresetManager(BaseFeatureManager):
 
         # Force update of the thermostat state
         self._vtherm.requested_state.force_changed()
-        await self._vtherm.update_states(force=True)
+        await self._vtherm.update_states(force=True, _command_cause=command_cause)
 
         self._vtherm.update_custom_attributes()
 
@@ -265,16 +294,145 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         return True
 
     @callback
-    async def _async_timed_preset_expired(self, _: datetime):
+    async def _async_timed_preset_expired(self, expiration: datetime):
         """Called when the timed preset timer expires."""
+        if self._is_expiration_held or expiration != self._timed_preset_end_time:
+            return
         _LOGGER.debug("%s - timed preset timer expired", self)
         await self._end_timed_preset()
+
+    async def async_hold_preset_expiration(self, origin: str, max_hold_sec: float) -> str:
+        """Suspend the processing of the timed-preset expiration and return an opaque token.
+
+        The expiration date is unchanged. The hold is released at the latest after
+        MAX_PRESET_EXPIRATION_HOLD_SEC seconds.
+
+        Args:
+            origin: A non-empty identifier of the holder, for logging
+            max_hold_sec: The requested hold duration in seconds, finite and positive
+
+        Raises:
+            ValueError: If origin or max_hold_sec is invalid
+        """
+        if not isinstance(origin, str) or not origin.strip():
+            raise ValueError(f"origin must be a non-empty string, got {origin!r}")
+        if isinstance(max_hold_sec, bool) or not isinstance(max_hold_sec, (int, float)) or not math.isfinite(max_hold_sec) or max_hold_sec <= 0:
+            raise ValueError(f"max_hold_sec must be a finite positive number, got {max_hold_sec!r}")
+
+        hold_sec = min(float(max_hold_sec), MAX_PRESET_EXPIRATION_HOLD_SEC)
+        token = uuid.uuid4().hex
+        cancel_limit = async_track_point_in_time(
+            self._hass,
+            partial(self._async_expiration_hold_limit_reached, token),
+            self._vtherm.now + timedelta(seconds=hold_sec),
+        )
+        self._expiration_holds[token] = (origin, cancel_limit)
+        _LOGGER.debug("%s - timed preset expiration held by %s for %.1f s", self, origin, hold_sec)
+        return token
+
+    async def async_release_preset_expiration(self, token: str) -> None:
+        """Release one expiration hold. Unknown or already released tokens are ignored.
+
+        When the last hold is released, an elapsed expiration is applied at once
+        and a future one is scheduled again.
+
+        Args:
+            token: The token returned by async_hold_preset_expiration
+        """
+        hold = self._expiration_holds.pop(token, None)
+        if hold is None:
+            return
+        origin, cancel_limit = hold
+        cancel_limit()
+        _LOGGER.debug("%s - timed preset expiration released by %s", self, origin)
+        if self._is_expiration_held or not self._is_timed_preset_active or self._timed_preset_end_time is None:
+            return
+
+        self._cancel_timed_preset_timer()
+        if self._timed_preset_end_time <= self._vtherm.now:
+            await self._end_timed_preset()
+        else:
+            self._schedule_expiration_timer()
+
+    @callback
+    def release_expiration_holds_on_intention_change(self):
+        """Release every generic expiration hold because the thermostat intention changed.
+
+        Never ends the timed preset synchronously: a pending expiration is
+        scheduled on the event loop. The legacy pause is not affected.
+        """
+        if not self._expiration_holds:
+            return
+        self._clear_expiration_holds()
+        if self._expiration_paused or not self._is_timed_preset_active or self._timed_preset_end_time is None:
+            return
+        self._cancel_timed_preset_timer()
+        self._schedule_expiration_timer()
+
+    async def _async_expiration_hold_limit_reached(self, token: str, _now: datetime):
+        """Release a hold that reached the core limit."""
+        hold = self._expiration_holds.get(token)
+        if hold is None:
+            return
+        _LOGGER.info("%s - timed preset expiration hold by %s reached its limit", self, hold[0])
+        await self.async_release_preset_expiration(token)
+
+    def _clear_expiration_holds(self):
+        """Drop every generic hold and cancel its limit timer."""
+        holds = self._expiration_holds
+        self._expiration_holds = {}
+        for _, cancel_limit in holds.values():
+            cancel_limit()
+
+    def _schedule_expiration_timer(self):
+        """Schedule the expiration of the current timed preset. A past end time fires on the next loop iteration."""
+        self._cancel_timer = async_track_point_in_time(
+            self._hass,
+            self._async_timed_preset_expired,
+            self._timed_preset_end_time,
+        )
+
+    @property
+    def _is_expiration_held(self) -> bool:
+        """Return True if the legacy pause or a generic hold suspends the expiration."""
+        return self._expiration_paused or bool(self._expiration_holds)
+
+    def pause_expiration(self):
+        """Pause expiration while a valid underlying setpoint candidate is debounced."""
+        if not self._is_timed_preset_active or self._expiration_paused:
+            return
+        self._cancel_timed_preset_timer()
+        self._expiration_paused = True
+
+    def resume_expiration(self):
+        """Resume a paused timed preset if its underlying candidate was not adopted."""
+        if not self._expiration_paused:
+            return
+        self._expiration_paused = False
+        if not self._is_timed_preset_active or self._timed_preset_end_time is None:
+            return
+        if self._timed_preset_end_time > self._vtherm.now:
+            self._cancel_timer = async_track_point_in_time(
+                self._hass,
+                self._async_timed_preset_expired,
+                self._timed_preset_end_time,
+            )
+        else:
+            self._hass.async_create_task(self._async_timed_preset_expired(self._timed_preset_end_time))
 
     async def _end_timed_preset(self, cancelled: bool = False):
         """End the timed preset and restore the original preset.
         At the end of a manual override, the interrupted timed preset is resumed if it is not over."""
         if not self._is_timed_preset_active:
             return
+
+        if not cancelled and self._expiration_notifier is not None:
+            end_time = self._timed_preset_end_time
+            await self._expiration_notifier()
+            # The awaited hook may have replaced, ended or held the timed preset
+            if not self._is_timed_preset_active or self._timed_preset_end_time != end_time or self._expiration_paused:
+                return
+            self._clear_expiration_holds()
 
         old_preset = self._timed_preset
         was_manual_override = self._is_manual_override
@@ -361,6 +519,32 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         self._vtherm.update_custom_attributes()
         self._vtherm.async_write_ha_state()
 
+    def cancel_without_revert(self, cause: str = "underlying_setpoint"):
+        """Cancel a timed preset without restoring its previous preset.
+
+        Args:
+            cause: The cause reported in the end event
+        """
+        if not self._is_timed_preset_active:
+            return
+
+        old_preset = self._timed_preset
+        was_manual_override = self._is_manual_override
+        self._cancel_timed_preset_timer()
+        self._reset_state()
+        write_event_log(_LOGGER, self._vtherm, f"Timed preset ended: {old_preset} (cancelled without revert: {cause})")
+        self._vtherm.send_event(
+            event_type=EventType.TIMED_PRESET_EVENT,
+            data={
+                "type": "end",
+                "name": self.name,
+                "preset": str(old_preset),
+                "cause": cause,
+                "restored_preset": str(VThermPreset.NONE),
+                "manual_override": was_manual_override,
+            },
+        )
+
     def _reset_state(self):
         """Reset the timed preset and manual override state"""
         self._is_timed_preset_active = False
@@ -370,12 +554,42 @@ class FeatureTimedPresetManager(BaseFeatureManager):
         self._is_manual_override = False
         self._resume_preset = None
         self._resume_end_time = None
+        self._expiration_paused = False
 
     def _cancel_timed_preset_timer(self):
         """Cancel the timed preset timer if active."""
         if self._cancel_timer:
             self._cancel_timer()
             self._cancel_timer = None
+
+    def capture_runtime_state(self) -> tuple:
+        """Return the timed preset and manual override state, to restore it after a failed change."""
+        return (
+            self._is_timed_preset_active,
+            self._timed_preset,
+            self._original_preset,
+            self._timed_preset_end_time,
+            self._is_manual_override,
+            self._resume_preset,
+            self._resume_end_time,
+            self._expiration_paused,
+        )
+
+    def restore_runtime_state(self, state: tuple):
+        """Restore a state returned by capture_runtime_state, with its expiration timer."""
+        self._cancel_timed_preset_timer()
+        (
+            self._is_timed_preset_active,
+            self._timed_preset,
+            self._original_preset,
+            self._timed_preset_end_time,
+            self._is_manual_override,
+            self._resume_preset,
+            self._resume_end_time,
+            self._expiration_paused,
+        ) = state
+        if self._is_timed_preset_active and not self._expiration_paused and self._timed_preset_end_time is not None:
+            self._schedule_expiration_timer()
 
     def add_custom_attributes(self, extra_state_attributes: dict[str, Any]):
         """Add some custom attributes"""

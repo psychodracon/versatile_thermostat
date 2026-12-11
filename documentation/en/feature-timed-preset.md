@@ -33,7 +33,7 @@ This feature is useful in several scenarios:
 
 > ![Tip](images/tips.png) _*Notes*_
 > - The timed preset has an intermediate priority: it is applied after safety and power (load shedding) checks, but before other features (presence, motion, etc.)
-> - If you manually change the preset while a timed preset is active, the timer is cancelled
+> - If you manually select a preset while a timed preset is active, the timer continues and the selected preset is applied when it expires
 > - The maximum duration is 1440 minutes (24 hours)
 
 ## Activate a timed preset
@@ -122,7 +122,7 @@ When you change the target temperature manually, _VTherm_ normally switches to t
 The duration is set in the advanced configuration (`manual_override_duration_min`, in minutes). It can be defined in the central configuration and overridden per _VTherm_. See [advanced configuration](feature-advanced.md#manual-override-duration). The default value `0` disables the feature, and the behaviour is then unchanged.
 
 How it works:
-1. A manual change of the target temperature (from the UI, from an automation calling `climate.set_temperature`, or from the underlying device when `Follow underlying temperature change` is enabled) starts a manual override. The manual temperature applies immediately.
+1. A manual change of the target temperature (from the UI, from an automation calling `climate.set_temperature`, or from the underlying device through the [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes) plugin) starts a manual override. The manual temperature applies immediately.
 2. Another manual change during the override restarts the timer with the full duration.
 3. When the timer expires, the preset that was active before the manual change is restored.
 4. If a timed preset was active when the manual change happened, it is resumed at the end of the override, until its own end time. If that end time has already passed, the preset that was active before the timed preset is restored.

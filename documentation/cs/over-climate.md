@@ -9,7 +9,6 @@
     - [Auto-ventilátor (Auto ventilace)](#auto-ventilátor-auto-ventilace)
     - [Kompenzace vnitřní teploty podkladového vybavení](#kompenzace-vnitřní-teploty-podkladového-vybavení)
   - [Specifické funkce](#specifické-funkce)
-  - [Sledování změn podkladové teploty](#sledování-změn-podkladové-teploty)
 
 ## Předpoklady
 
@@ -95,17 +94,15 @@ Specifické funkce lze konfigurovat prostřednictvím dedikované možnosti v me
 Specifické funkce, které vyžadují konfiguraci pro tento typ VTherm, jsou:
 1. Auto-start/stop: Automatické spuštění a zastavení VTherm na základě předpovědí použití. Toto je popsáno zde: [funkce auto-start/stop](feature-auto-start-stop.md).
 2. Pokud je zvolena regulace ventilu, konfigurace algoritmu TPI je přístupná z menu. Viz ([algoritmy](algorithms.md)).
+3. Pokud je zvolena regulace ventilu, můžete _VTherm_ přepnout do režimu spánku (sleep). Režim spánku je specifický pro tento typ termostatu a umožňuje vypnout _VTherm_ při plném 100% otevření ventilu. Režim spánku lze aktivovat dvěma způsoby:
+
+   > [!NOTE]
+   > Režim spánku (`sleep` / `Zzz`) vyžaduje kartu kompatibilní s Versatile Thermostat, například [Versatile Thermostat UI Card](additions.md#karta-versatile-thermostat-ui). Výchozí karta termostatu (climate) Home Assistant není podporována: `sleep` sice uvádí v `hvac_modes`, ale nelze jej vybrat (`climate.set_hvac_mode` zamítá `sleep`, který není standardním `HVACMode` HA).
+
+   1. buď pomocí [karty VTherm UI Card](additions.md#karta-versatile-thermostat-ui) stisknutím tlačítka 'Zzz',
+   2. nebo zavoláním akce s názvem `service_set_hvac_mode_sleep`. Viz [Akce](reference.md#akce-služby)
 
 ## Sledování změn podkladové teploty
 
-Někteří uživatelé chtějí pokračovat v používání svého zařízení jako dříve (bez _VTherm_). Například můžete chtít použít dálkové ovládání vaší _PAC_ nebo otočit knoflíkem na vaší _TRV_.
-Pokud jste v tomto případě, byla do zařízení _VTherm_ přidána entita nazvaná `Follow underlying temp changes`:
-
-![Sledování změn teploty](images/entity-follow-under-temp-change.png)
-
-Když je tato entita 'On', všechny změny teploty nebo stavu provedené přímo na podkladovém zařízení se odrazí ve _VTherm_.
-
-Buďte opatrní, pokud používáte tuto funkci, vaše zařízení je nyní ovládáno dvěma způsoby: _VTherm_ a přímo vámi. Příkazy mohou být protichůdné, což by mohlo vést ke zmatku ohledně stavu zařízení. _VTherm_ je vybaven mechanismem zpoždění, který zabraňuje smyčkám: uživatel dá setpoint, který je zachycen _VTherm_ a změní setpoint, ... Toto zpoždění může způsobit, že změna provedená přímo na zařízení bude ignorována, pokud jsou tyto změny příliš blízko v čase.
-
-Některá zařízení (jako například Daikin) mění stav sama od sebe. Pokud je zaškrtnuté políčko, může to vypnout _VTherm_, když to není to, co jste chtěli.
-Proto je lepší to nepoužívat. Generuje to hodně zmatku a mnoho žádostí o podporu.
+> [!IMPORTANT]
+> Sledování změn teploty připojeného zařízení zajišťuje plugin [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes). Přidává přepínač ke každému termostatu `over_climate`, který má vlastní nastavení pluginu nebo používá jeho globální nastavení. Globální nastavení poskytuje výchozí hodnoty, nikoli společný přepínač.

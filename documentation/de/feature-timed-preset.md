@@ -33,7 +33,7 @@ Diese Funktion ist in mehreren Szenarien nützlich:
 
 > ![Tip](images/tips.png) _*Hinweise*_
 > - Die zeitgesteuerte Voreinstellung hat eine mittlere Priorität: Es wird nach Sicherheits- und Leistungsprüfungen (Lastabwurf) angewandt, aber noch vor anderen Funktionen (Anwesenheit, Bewegung usw.)
-> - Wenn Sie den Vorgabewert manuell ändern, während eine zeitgesteuerte Voreinstellung aktiv ist, wird der Timer abgebrochen
+> - Wenn Sie während einer aktiven zeitgesteuerten Voreinstellung manuell einen Vorgabewert auswählen, läuft der Timer weiter und der ausgewählte Vorgabewert wird nach Ablauf des Timers angewandt
 > - Die maximale Dauer beträgt 1440 Minuten (24 Stunden)
 
 ## Zeitgesteuerte Voreinstellung aktivieren
@@ -122,7 +122,7 @@ Wenn Sie die Zieltemperatur manuell ändern, wechselt _VTherm_ normalerweise zur
 Die Dauer wird in der erweiterten Konfiguration festgelegt (`manual_override_duration_min`, in Minuten). Sie kann in der zentralen Konfiguration definiert und pro _VTherm_ überschrieben werden. Siehe [erweiterte Konfiguration](feature-advanced.md#dauer-der-manuellen-übersteuerung). Der Standardwert `0` deaktiviert die Funktion, das Verhalten bleibt dann unverändert.
 
 Funktionsweise:
-1. Eine manuelle Änderung der Zieltemperatur (über die Oberfläche, über eine Automatisierung mit `climate.set_temperature` oder über das zugrunde liegende Gerät, wenn `Follow underlying temperature change` aktiviert ist) startet eine manuelle Übersteuerung. Die manuelle Temperatur gilt sofort.
+1. Eine manuelle Änderung der Zieltemperatur (über die Oberfläche, über eine Automatisierung mit `climate.set_temperature` oder über das zugrunde liegende Gerät über das Plugin [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/de/plugins/#jmcollin78/vtherm_follow_device_changes)) startet eine manuelle Übersteuerung. Die manuelle Temperatur gilt sofort.
 2. Eine weitere manuelle Änderung während der Übersteuerung startet den Timer mit der vollen Dauer neu.
 3. Wenn der Timer abläuft, wird die Voreinstellung wiederhergestellt, die vor der manuellen Änderung aktiv war.
 4. War beim manuellen Ändern eine zeitgesteuerte Voreinstellung aktiv, wird sie am Ende der Übersteuerung bis zu ihrer eigenen Endzeit fortgesetzt. Ist diese Endzeit bereits verstrichen, wird die Voreinstellung wiederhergestellt, die vor der zeitgesteuerten Voreinstellung aktiv war.

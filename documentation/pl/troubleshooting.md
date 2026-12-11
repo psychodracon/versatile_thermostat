@@ -1,10 +1,13 @@
 
 # Usuwanie problemów
 
+[VTherm Assistant](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_assistant) pomaga diagnozować i wyjaśniać sytuacje oraz przeszukiwać dokumentację.
+
 - [Usuwanie problemów](#usuwanie-problemów)
   - [System Heatzy](#system-heatzy)
   - [Grzejnik z przewodem sterującym (Nodon SIN-4-FP-21)](#grzejnik-z-przewodem-sterującym-nodon-sin-4-fp-21)
   - [System Netatmo](#system-netatmo)
+  - [Kocioł główny nie działa](#kocioł-główny-nie-działa)
   - [Gdy grzeje tylko pierwszy grzejnik](#gdy-grzeje-tylko-pierwszy-grzejnik)
   - [Procent VTherm i stopień otwarcia zaworu różnią się](#procent-vtherm-i-stopień-otwarcia-zaworu-różnią-się)
   - [Grzejnik grzeje nawet po przekroczeniu zadanej temperatury lub nie grzeje, gdy temperatura w pomieszczeniu jest znacznie niższa od zadanej.](#grzejnik-grzeje-nawet-po-przekroczeniu-zadanej-temperatury-lub-nie-grzeje-gdy-temperatura-w-pomieszczeniu-jest-znacznie-niższa-od-zadanej)
@@ -16,7 +19,9 @@
     - [Jak wysłać powiadomienie o wystąpieniu takiej sytuacji?](#jak-wysłać-powiadomienie-o-wystąpieniu-takiej-sytuacji)
     - [Jak to naprawić?](#jak-to-naprawić)
   - [Grupa osób jako sensor obecności](#grupa-osób-jako-sensor-obecności)
-  - [Aktywacja logów dla _*Versatile Thermostat*_](#aktywacja-logów-dla-versatile-thermostat)
+  - [Włączenie dzienników Versatile Thermostat](#włączenie-dzienników-versatile-thermostat)
+    - [Użyj log-collector (zalecana metoda)](#użyj-log-collector-zalecana-metoda)
+    - [Włącz dzienniki w Home Assistant (stara metoda)](#włącz-dzienniki-w-home-assistant-stara-metoda)
   - [_VTherm_ nie śledzi zmian wartości zadanych wprowadzanych bezpośrednio na urządzeniu bazowym (`termostat na klimacie`)](#vtherm-nie-śledzi-zmian-wartości-zadanych-wprowadzanych-bezpośrednio-na-urządzeniu-bazowym-termostat-na-klimacie)
   - [_VTherm_ automatycznie przełącza się na tryb `Chłodzenie` lub `Grzanie`](#vtherm-automatycznie-przełącza-się-na-tryb-chłodzenie-lub-grzanie)
   - [Detekcja otwarcia okien nie zapobiega zmianom presetów](#detekcja-otwarcia-okien-nie-zapobiega-zmianom-presetów)
@@ -106,6 +111,13 @@ System oparty na termostatach TRV Netatmo nie współpracuje dobrze z _VTherm_. 
 
 Niektórym użytkownikom udało się jednak pomyślnie zintegrować _VTherm_ z **Netatmo** poprzez wprowadzenie wirtualnego przełącznika między _VTherm_ a jednostką `climate` Netatmo.
 
+
+## Kocioł główny nie działa
+
+Jeśli kocioł główny nie uruchamia się, mimo że _VTherm_ żąda ogrzewania, sprawdź trzy poniższe punkty:
+1. Funkcja kotła głównego jest włączona w konfiguracji centralnej (zaznaczono « Dodaj kocioł główny »).
+2. W konfiguracji głównej każdego _VTherm_, który ma sterować kotłem, zaznaczono opcję « Wyzwalacz głównego bojlera ».
+3. Na koniec sprawdź, czy wśród encji konfiguracji centralnej próg aktywacji na podstawie liczby urządzeń (`number.boiler_activation_threshold`) lub mocy (`number.boiler_power_activation_threshold`) ma odpowiednią wartość większą od zera. Liczone są tylko urządzenia należące do _VThermów_ oznaczonych jako wyzwalacze kotła głównego. Kocioł zostaje aktywowany, gdy tylko zostanie przekroczony jeden z progów o wartości większej od zera. Zobacz [sterowanie kotłem głównym](feature-central-boiler.md) i [atrybuty podstawowe](base-attributes.md).
 
 ## Gdy grzeje tylko pierwszy grzejnik
 
@@ -259,7 +271,7 @@ Musisz przeładować konfigurację YAML (Developer Tools / YAML / All Configurat
 
 ## _VTherm_ nie śledzi zmian wartości zadanych wprowadzanych bezpośrednio na urządzeniu bazowym (`termostat na klimacie`)
 
-Zobacz szczegółowy opis tej funkcji [tutaj](over-climate.md#track-underlying-temperature-changes).
+To zachowanie nie jest częścią rdzenia _VTherm_. Zapewnia je wtyczka [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes), która przenosi na termostat zmiany wartości zadanej wprowadzone na urządzeniu bazowym.
 
 ## _VTherm_ automatycznie przełącza się na tryb `Chłodzenie` lub `Grzanie`
 

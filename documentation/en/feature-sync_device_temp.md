@@ -6,7 +6,7 @@
   - [Configuration](#configuration)
   - [Synchronization Mode](#synchronization-mode)
     - [Mode 1: Using a Calibration Entity](#mode-1-using-a-calibration-entity)
-      - [Mode 2: Direct Copy of External Temperature](#mode-2-direct-copy-of-external-temperature)
+    - [Mode 2: Direct Copy of External Temperature](#mode-2-direct-copy-of-external-temperature)
 
 ## Principle
 
@@ -18,8 +18,8 @@ The two available synchronization modes are:
 
 The choice will depend on what your underlying device can do.
 For example:
-1. the Sonoff TRVZB can do both. You will use either the calibration offset via the exposed entity with a compass, or the named external temperature (`external_temperature_input`). Be careful to set the `sensor_select` option to `external` in this case,
-2. the Aqara W600 only has the calibration entity (the icon is a compass by default)
+1. the [Sonoff TRVZB](https://www.versatile-thermostat.org/en/devices/sonoff-trvzb/) can do both. You will use either the calibration offset via the exposed entity with a compass, or the named external temperature (`external_temperature_input`). Be careful to set the `sensor_select` option to `external` in this case,
+2. the [Aqara W600](https://www.versatile-thermostat.org/en/devices/aqara-w600/) only has the calibration entity (the icon is a compass by default)
 
 ## Prerequisites
 
@@ -78,6 +78,7 @@ VTherm:
 - Avoids oscillations due to compensation,
 - Works with all devices exposing a calibration `number` entity,
 - The calibration is sent each time a new temperature is received from the room sensor independently of the _VTherm_ calculation cycle.
+- When the room temperature does not change, the offset is computed again every 30 minutes at the next calculation cycle and sent if it differs.
 
 ### Mode 2: Direct Copy of External Temperature
 
@@ -98,6 +99,7 @@ VTherm:
 - Works with certain devices that accept the `external_temperature_input` parameter,
 - The device can directly use this temperature for its regulation,
 - The temperature is sent each time a new temperature is received from the room sensor independently of the _VTherm_ calculation cycle.
+- When the room temperature does not change, the temperature is sent again every 30 minutes at the next calculation cycle, so that a device which drops an external temperature that is not refreshed (the Sonoff TRVZB falls back to its internal sensor after about 2 hours) keeps using it.
 
 
 **Disadvantages**:

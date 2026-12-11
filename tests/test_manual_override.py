@@ -128,7 +128,7 @@ async def test_start_manual_override_from_preset(hass: HomeAssistant):
     assert manager.timed_preset_end_time == NOW + timedelta(minutes=60)
     assert vtherm.requested_state.preset == VThermPreset.NONE
     assert mock_track.call_args[0][2] == NOW + timedelta(minutes=60)
-    vtherm.update_states.assert_called_with(force=True)
+    vtherm.update_states.assert_called_with(force=True, _command_cause=None)
 
 
 async def test_start_manual_override_disabled_or_no_preset(hass: HomeAssistant):
@@ -538,68 +538,6 @@ async def test_override_expires_during_window_open(hass: HomeAssistant, skip_has
     entity.remove_thermostat()
 
 
-@pytest.mark.parametrize("expected_lingering_tasks", [True])
-@pytest.mark.parametrize("expected_lingering_timers", [True])
-async def test_over_climate_follow_underlying_starts_override_and_echo_ignored(hass: HomeAssistant, skip_hass_states_is_state, skip_turn_on_off_heater, skip_send_event):
-    """Review focus 4: a TRV setpoint change starts the override, the TRV echo after the revert does not start a new one"""
-    temps = {VThermPreset.FROST: 7, VThermPreset.ECO: 16, VThermPreset.COMFORT: 17, VThermPreset.BOOST: 18}
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        title="TheOverClimateMockName",
-        unique_id="uniqueId",
-        data=PARTIAL_CLIMATE_NOT_REGULATED_CONFIG | OVERRIDE_60,
-    )
-    await create_and_register_mock_climate(hass, "mock_climate", "MockClimateName", {}, hvac_mode=VThermHvacMode_HEAT, hvac_action=HVACAction.OFF)
-
-    with patch("custom_components.versatile_thermostat.underlyings.UnderlyingClimate.set_hvac_mode"):
-        entity = await create_thermostat(hass, entry, "climate.theoverclimatemockname", temps)
-        assert entity
-        entity._set_now(NOW_TZ)
-        entity.set_follow_underlying_temp_change(True)
-
-        await entity.async_set_hvac_mode(VThermHvacMode_HEAT)
-        await entity.async_set_preset_mode(VThermPreset.COMFORT)
-        assert entity.target_temperature == 17
-
-        # The TRV acknowledges the heat mode and the comfort setpoint (inside the echo filter, ignored)
-        await send_climate_change_event_with_temperature(
-            entity, VThermHvacMode_HEAT, VThermHvacMode_HEAT, HVACAction.OFF, HVACAction.OFF, NOW_TZ, 17, True, "climate.mock_climate"
-        )
-        assert entity.preset_mode == VThermPreset.COMFORT
-
-        # The TRV knob is turned 11 s later (outside the echo filter)
-        await send_climate_change_event_with_temperature(
-            entity, VThermHvacMode_HEAT, VThermHvacMode_HEAT, HVACAction.OFF, HVACAction.OFF, NOW_TZ + timedelta(seconds=11), 21, True, "climate.mock_climate"
-        )
-        assert entity.target_temperature == 21
-        assert entity.preset_mode == VThermPreset.NONE
-        assert entity.timed_preset_manager.is_manual_override is True
-
-        # The override expires: back to comfort, the setpoint is sent to the TRV
-        await expire_override(entity, 61)
-        assert entity.preset_mode == VThermPreset.COMFORT
-        assert entity.target_temperature == 17
-
-        # The TRV still reports its previous manual setpoint (21, far from the 17 just sent) within the echo
-        # filter window: it differs from the last sent setpoint so only the filter prevents a new override
-        await send_climate_change_event_with_temperature(
-            entity, VThermHvacMode_HEAT, VThermHvacMode_HEAT, HVACAction.OFF, HVACAction.OFF, NOW_TZ + timedelta(minutes=61, seconds=2), 21, True, "climate.mock_climate"
-        )
-        assert entity.preset_mode == VThermPreset.COMFORT
-        assert entity.timed_preset_manager.is_timed_preset_active is False
-
-        # Control case: the same 21 setpoint report arriving after the echo filter window is taken
-        # as a manual change and starts an override, so only the filter prevented it above
-        await send_climate_change_event_with_temperature(
-            entity, VThermHvacMode_HEAT, VThermHvacMode_HEAT, HVACAction.OFF, HVACAction.OFF, NOW_TZ + timedelta(minutes=61, seconds=20), 21, True, "climate.mock_climate"
-        )
-        assert entity.preset_mode == VThermPreset.NONE
-        assert entity.timed_preset_manager.is_manual_override is True
-
-    entity.remove_thermostat()
-
-
-@pytest.mark.parametrize("expected_lingering_tasks", [True])
 @pytest.mark.parametrize("expected_lingering_timers", [True])
 async def test_select_preset_none_during_override_refreshes_attributes(hass: HomeAssistant, skip_hass_states_is_state, fake_underlying_switch):
     """Review 1: selecting none during an override (state unchanged) clears the exposed attributes at once"""

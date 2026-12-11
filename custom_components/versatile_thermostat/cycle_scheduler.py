@@ -14,6 +14,7 @@ from vtherm_api.command_receipt import (
     CommandReceiptCallback,
     CommandReceiptKind,
 )
+from vtherm_api import PowerCommandKind, UnderlyingPowerCommand
 from vtherm_api.log_collector import get_vtherm_logger
 from typing import Any, Callable, NamedTuple
 
@@ -29,6 +30,8 @@ from .cycle_tick_logic import (
     compute_target_state,
     evaluate_need_on,
     evaluate_need_off,
+    is_duration_sufficient,
+    keep_on_duration_when_postponed,
     compute_e_eff,
 )
 _LOGGER = get_vtherm_logger(__name__)
@@ -74,16 +77,27 @@ def calculate_cycle_times(
     on_time_sec = on_percent * cycle_sec
     forced_by_timing = False
 
-    if on_time_sec > 0 and on_time_sec < min_on:
+    if on_time_sec > 0 and not is_duration_sufficient(on_time_sec, min_on):
         on_time_sec = 0
         forced_by_timing = True
 
+    # When the predicate accepts a duration that is nominally the minimum, publish
+    # the minimum itself: integer truncation would otherwise drop one second below
+    # the bound that was just accepted, and the executed duration would differ from
+    # the published one.
+    if 0 < on_time_sec < min_on and is_duration_sufficient(on_time_sec, min_on):
+        on_time_sec = float(min_on)
+
     off_time_sec = cycle_sec - on_time_sec
 
-    if on_time_sec < cycle_sec and off_time_sec < min_off:
+    # Same predicate on the OFF bound, so planning and execution cannot diverge.
+    if on_time_sec < cycle_sec and not is_duration_sufficient(off_time_sec, min_off):
         on_time_sec = cycle_sec
         off_time_sec = 0
         forced_by_timing = True
+
+    if 0 < off_time_sec < min_off and is_duration_sufficient(off_time_sec, min_off):
+        off_time_sec = float(min_off)
 
     return int(on_time_sec), int(off_time_sec), forced_by_timing
 
@@ -395,7 +409,8 @@ class CycleScheduler:
                 self._thermostat,
             )
 
-        await self._cancel_cycle_impl()
+        # The cancellation is internal: the CYCLE_START notification follows, no STOP is sent
+        await self._cancel_cycle_impl(_restarting=True)
 
         # Store current cycle parameters for repeat
         self._set_pending_cycle(hvac_mode, on_time_sec, off_time_sec, realized_on_percent, request)
@@ -422,8 +437,30 @@ class CycleScheduler:
 
             if self._is_valve_mode:
                 await self._start_cycle_valve(hvac_mode)
+                await self._fire_underlying_power(
+                    PowerCommandKind.CYCLE_START,
+                    hvac_mode,
+                    request.requested_on_percent,
+                    realized_on_percent,
+                    on_time_sec,
+                    off_time_sec,
+                    _from_cycle_end,
+                )
             else:
-                await self._start_cycle_switch(hvac_mode, on_time_sec, off_time_sec, realized_on_percent)
+                if await self._start_cycle_switch(hvac_mode, on_time_sec, off_time_sec, realized_on_percent) is False:
+                    return
+                # Offsets only exist for a real tick cycle (not for the 0% and 100% branches)
+                offsets = {state.underlying: state.offset for state in self._states}
+                await self._fire_underlying_power(
+                    PowerCommandKind.CYCLE_START,
+                    hvac_mode,
+                    request.requested_on_percent,
+                    realized_on_percent,
+                    on_time_sec,
+                    off_time_sec,
+                    _from_cycle_end,
+                    offsets,
+                )
         finally:
             self._is_starting = False
 
@@ -471,6 +508,14 @@ class CycleScheduler:
 
         self._set_active_cycle(hvac_mode, on_time_sec, off_time_sec, realized_on_percent)
         await self._apply_valve_command(hvac_mode, on_time_sec, off_time_sec)
+        await self._fire_underlying_power(
+            PowerCommandKind.UPDATE,
+            hvac_mode,
+            request.requested_on_percent,
+            realized_on_percent,
+            on_time_sec,
+            off_time_sec,
+        )
         await self._fire_command_receipt(
             CommandReceiptKind.UPDATE,
             hvac_mode,
@@ -493,6 +538,14 @@ class CycleScheduler:
         self._set_active_cycle(hvac_mode, on_time_sec, off_time_sec, on_percent)
         await self._apply_valve_command(hvac_mode, on_time_sec, off_time_sec)
         self._append_valve_cycle_trace(on_percent)
+        await self._fire_underlying_power(
+            PowerCommandKind.UPDATE,
+            hvac_mode,
+            request.requested_on_percent,
+            on_percent,
+            on_time_sec,
+            off_time_sec,
+        )
         await self._fire_command_receipt(
             CommandReceiptKind.UPDATE,
             hvac_mode,
@@ -577,7 +630,7 @@ class CycleScheduler:
         if hvac_mode == VThermHvacMode_OFF or on_time_sec <= 0:
             # Turn off all underlyings
             for under in self._underlyings:
-                if under.is_device_active:
+                if under.is_device_active is True or under.is_on_part_running is True:
                     await under.turn_off()
                 under._should_be_on = False
             # Keep a real master-cycle start time so the next automatic restart
@@ -590,7 +643,10 @@ class CycleScheduler:
         if on_time_sec >= self._cycle_duration_sec:
             # 100% power: Turn on all underlyings unconditionally to enforce state
             for under in self._underlyings:
-                await under.turn_on()
+                states = self._states
+                if await under.turn_on() is False:
+                    await self._cleanup_refused_start(states)
+                    return False
                 under._should_be_on = True
             # Keep a real master-cycle start time for the same reason as 0% cycles.
             self._cycle_start_time = time.time()
@@ -600,11 +656,17 @@ class CycleScheduler:
 
         self._init_cycle(on_percent)
 
-        # Start ticking immediately with is_initial=True to enforce state
-        await self._tick(_is_initial=True)
+        # Start ticking immediately
+        if await self._tick(_is_initial=True) is False:
+            return False
 
         # Also ensure master cycle end is scheduled independently to wrap up the cycle
         self._cycle_end_unsub = async_call_later(self._hass, self._cycle_duration_sec, self._on_master_cycle_end)
+
+    async def _cleanup_refused_start(self, states):
+        """Stop the still-current cycle after an explicit ON refusal."""
+        if self._states is states and self._current_hvac_mode is not None and not self._is_cancelling:
+            await self._thermostat.async_underlying_entity_turn_off()
 
     def _init_cycle(self, on_percent: float):
         """Initialize states and penalty for the new cycle.
@@ -636,8 +698,12 @@ class CycleScheduler:
         """Evaluate all underlyings and schedule the next tick.
 
         When _is_initial=True (called at cycle start), current_t is forced to 0.0
-        to avoid floating-point drift, and the is_device_active check is skipped so
-        the desired state is always enforced unconditionally on the first tick.
+        to avoid floating-point drift.
+
+        Each underlying is compared with its commanded state (is_on_part_running),
+        as the keep-alive and the repair do, not with what HA shows: the shown
+        state may be stale while a command is in flight. The shown state only
+        counts while the commanded state is unknown.
         """
         from homeassistant.util import dt as dt_util
         now = time.time()
@@ -667,8 +733,12 @@ class CycleScheduler:
             else:
                 under_dt = 999999.0  # Safe large value if no history
 
+            commanded_on = under.is_on_part_running
+            if commanded_on is None:
+                commanded_on = under.is_device_active
+
             if target_is_on:
-                if not under.is_device_active:
+                if not commanded_on:
                     action, new_on_t, pen_delta = evaluate_need_on(
                         under_dt, state_duration,
                         self.min_deactivation_delay, self.min_activation_delay,
@@ -679,12 +749,23 @@ class CycleScheduler:
                             "%s - tick turn_on (state_duration=%.1fs, initial=%s)",
                             under, state_duration, _is_initial
                         )
+                        states = self._states
                         try:
-                            await under.turn_on()
-                            under._should_be_on = True
+                            result = await under.turn_on()
                         except Exception as err:
                             _LOGGER.error("%s - tick turn_on failed: %s", under, err)
+                        else:
+                            if result is False:
+                                await self._cleanup_refused_start(states)
+                                return False
+                            under._should_be_on = True
                     elif action == 'skip' and new_on_t is not None:
+                        if under_dt < self.min_deactivation_delay and is_duration_sufficient(state_duration, self.min_activation_delay):
+                            # Only the minimal deactivation delay holds this ON phase back:
+                            # start it later, but do not shorten it.
+                            state.off_t, pen_delta = keep_on_duration_when_postponed(
+                                state.on_t, state.off_t, new_on_t, self._cycle_duration_sec, pen_delta
+                            )
                         _LOGGER.debug(
                             "%s - tick skip turn_on (racollage), on_t shifted %.1f -> %.1f, penalty=%.1f",
                             under, state.on_t, new_on_t, pen_delta
@@ -695,13 +776,10 @@ class CycleScheduler:
                         if 0 < resched_time < next_global_tick:
                             next_global_tick = resched_time
                 elif _is_initial:
-                    # Enforce state unconditionally on the first tick
-                    if not under.is_device_active:
-                        await under.turn_on()
                     under._should_be_on = True
 
             elif not target_is_on:
-                if under.is_device_active:
+                if commanded_on:
                     action, new_off_t, pen_delta = evaluate_need_off(
                         under_dt, state_duration,
                         self.min_activation_delay, self.min_deactivation_delay,
@@ -727,14 +805,6 @@ class CycleScheduler:
                         resched_time = new_off_t - current_t
                         if 0 < resched_time < next_global_tick:
                             next_global_tick = resched_time
-                elif _is_initial:
-                    # Enforce state unconditionally on the first tick
-                    if under.is_device_active:
-                        try:
-                            await under.turn_off()
-                            under._should_be_on = False
-                        except Exception as err:
-                            _LOGGER.error("%s - initial turn_off failed: %s", under, err)
 
         # Ensure we do not schedule too fast (< 0.1s)
         next_global_tick = max(0.1, next_global_tick)
@@ -787,8 +857,12 @@ class CycleScheduler:
         """Cancel the current cycle if one is running."""
         await self._cancel_cycle_impl()
 
-    async def _cancel_cycle_impl(self):
-        """Internal cancel logic, shared by cancel_cycle() and start_cycle()."""
+    async def _cancel_cycle_impl(self, _restarting: bool = False):
+        """Internal cancel logic, shared by cancel_cycle() and start_cycle().
+
+        _restarting is True when start_cycle() cancels the running cycle to start a new one:
+        the CYCLE_START notification follows, so no STOP notification is sent.
+        """
         was_running = self.is_cycle_running
 
         # Set before unsubscribing so that is_cycle_running stays True
@@ -822,6 +896,15 @@ class CycleScheduler:
         self._set_active_cycle(None, 0, 0, 0.0)
         self._cycle_start_time = 0.0
         self._cycle_start_monotonic = None
+        if was_running and not _restarting:
+            await self._fire_underlying_power(
+                PowerCommandKind.STOP,
+                getattr(self._thermostat, "vtherm_hvac_mode", None),
+                0.0,
+                0.0,
+                0.0,
+                self._cycle_duration_sec,
+            )
         # Reset only after all state is cleared so the guard stays active until fully done.
         self._is_cancelling = False
         _LOGGER.debug("%s - Cycle cancelled", self._thermostat)
@@ -893,6 +976,62 @@ class CycleScheduler:
                     callback,
                     ex,
                 )
+
+    async def _fire_underlying_power(
+        self,
+        kind: PowerCommandKind,
+        hvac_mode: VThermHvacMode | None,
+        requested_on_percent: float,
+        applied_on_percent: float,
+        on_time_sec: float,
+        off_time_sec: float,
+        is_repeat: bool = False,
+        offsets: dict | None = None,
+    ) -> None:
+        """Issue #2181 - notify the external feature managers of the power of each underlying.
+
+        offsets maps an underlying to its start offset in the cycle (switch only).
+        The command carries the monotonic time of the cycle start (like the receipts) because the
+        notification can reach a manager late: the managers are awaited one after the other.
+        """
+        # Cheap exit without any external manager (the common case)
+        if not self._thermostat.external_manager:
+            return
+        if getattr(self._thermostat, "is_inhibited", False) is True:
+            # The inhibition command gate drops every underlying command: nothing is applied
+            _LOGGER.debug("%s - underlying power hook not called (kind=%s): the thermostat is inhibited", self._thermostat, kind)
+            return
+        for under in self._underlyings:
+            _LOGGER.debug(
+                "%s - underlying power hook for %s: kind=%s requested_on_percent=%s applied_on_percent=%s repeat=%s",
+                self._thermostat,
+                under.entity_id,
+                kind,
+                requested_on_percent,
+                applied_on_percent,
+                is_repeat,
+            )
+            climate_entity_id = getattr(under, "climate_entity_id", None)
+            offset = offsets.get(under) if offsets else None
+            command = UnderlyingPowerCommand(
+                underlying_entity_id=under.entity_id,
+                underlying_type=str(under.entity_type),
+                climate_entity_id=climate_entity_id if isinstance(climate_entity_id, str) else None,
+                hvac_mode=str(hvac_mode if hvac_mode is not None else VThermHvacMode_OFF),
+                kind=kind,
+                requested_on_percent=requested_on_percent,
+                applied_on_percent=applied_on_percent,
+                on_time_sec=float(on_time_sec),
+                off_time_sec=float(off_time_sec),
+                cycle_duration_sec=float(self._cycle_duration_sec),
+                start_offset_sec=offset,
+                is_repeat=is_repeat,
+                # Same time origin as the applied-command receipts: None outside a running cycle
+                # (always the case for STOP, the cycle start being cleared before the notification)
+                cycle_start_monotonic=self._cycle_start_monotonic,
+                monotonic=time.monotonic(),
+            )
+            await self._thermostat.external_manager.async_on_underlying_power(command)
 
     async def _fire_command_receipt(
         self,

@@ -9,13 +9,28 @@ from datetime import datetime, timedelta
 
 from enum import StrEnum
 
-from homeassistant.const import ATTR_ENTITY_ID, STATE_ON, STATE_OFF, STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
+from homeassistant.const import ATTR_ENTITY_ID, ATTR_SUPPORTED_FEATURES, ATTR_TEMPERATURE, STATE_ON, STATE_OFF, STATE_UNAVAILABLE, STATE_UNKNOWN, UnitOfTemperature
 from homeassistant.core import State
 
 from homeassistant.exceptions import ServiceNotFound
 
 from homeassistant.core import HomeAssistant, CALLBACK_TYPE, Context, ServiceResponse
 from homeassistant.components.climate import (
+    ATTR_CURRENT_HUMIDITY,
+    ATTR_CURRENT_TEMPERATURE,
+    ATTR_FAN_MODE,
+    ATTR_FAN_MODES,
+    ATTR_HVAC_ACTION,
+    ATTR_HVAC_MODES,
+    ATTR_MAX_TEMP,
+    ATTR_MIN_TEMP,
+    ATTR_SWING_HORIZONTAL_MODE,
+    ATTR_SWING_HORIZONTAL_MODES,
+    ATTR_SWING_MODE,
+    ATTR_SWING_MODES,
+    ATTR_TARGET_TEMP_HIGH,
+    ATTR_TARGET_TEMP_LOW,
+    ATTR_TARGET_TEMP_STEP,
     ClimateEntityFeature,
     DOMAIN as CLIMATE_DOMAIN,
     HVACAction,
@@ -35,8 +50,10 @@ from homeassistant.components.number import SERVICE_SET_VALUE
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
+from vtherm_api import UnderlyingCommandKind, UnderlyingCommandOutcome, ValveCommand, ValveCommandCause, ValveWriteRequest
 from vtherm_api.log_collector import get_vtherm_logger
 from .opening_degree_algorithm import OpeningClosingDegreeCalculation
+from .commons import is_finite_number, round_to_nearest
 
 
 from .const import *  # pylint: disable=wildcard-import, unused-wildcard-import
@@ -44,11 +61,14 @@ from .vtherm_hvac_mode import VThermHvacMode, from_ha_hvac_mode, to_legacy_ha_hv
 from .keep_alive import IntervalCaller
 from .vtherm_central_api import VersatileThermostatAPI
 from .underlying_state_manager import UnderlyingStateManager
+from .underlying_command import async_call_underlying_service, async_report_climate_command, async_report_service_outcome, async_send_climate_command, command_context
+from .operation_context import restore_operation_context
 from .inhibition_manager import CommandGate, InhibitionManager
 
 resend_delay_sec = 2
 
 _LOGGER = get_vtherm_logger(__name__)
+
 
 class UnderlyingEntityType(StrEnum):
     """All underlying device type"""
@@ -103,6 +123,11 @@ class UnderlyingEntity:
     def entity_id(self):
         """The entity id represented by this class"""
         return self._entity_id
+
+    @property
+    def last_command_sent_datetime(self) -> datetime:
+        """Return the time of the last successfully sent command."""
+        return self._last_command_sent_datetime
 
     @property
     def power_reservation_key(self) -> str:
@@ -165,7 +190,7 @@ class UnderlyingEntity:
         ):
             await self._api.central_boiler_manager.nb_device_active_for_boiler_entity.calculate_nb_active_devices(None)
 
-    async def set_hvac_mode(self, hvac_mode: VThermHvacMode):
+    async def set_hvac_mode(self, hvac_mode: VThermHvacMode, command_cause: str | None = None):
         """Set the HVACmode"""
         self._hvac_mode = hvac_mode
         return
@@ -234,15 +259,9 @@ class UnderlyingEntity:
         return_response: bool = False,
     ) -> ServiceResponse:
         """Wrapper for HASS service calls"""
-        if self.is_command_blocked(domain, service):
-            return None
-        try:
-            response: ServiceResponse = await self._hass.services.async_call(domain, service, service_data, blocking, context, target, return_response)
-
-            self._last_command_sent_datetime = self._thermostat.now
-            return response
-        except Exception as err:
-            _LOGGER.error("%s - Error calling service %s.%s: %s. The underlying will not change its state.", self, domain, service, err)
+        response, outcome = await async_call_underlying_service(self, domain, service, service_data, blocking, context, target, return_response)
+        await async_report_service_outcome(self, domain, service, service_data, outcome)
+        return response
 
     def clamp_sent_value(self, value) -> float:
         """capping of the value send to the underlying eqt"""
@@ -283,6 +302,11 @@ class UnderlyingEntity:
     def hvac_mode(self) -> VThermHvacMode | None:
         """Return the current hvac_mode"""
         return self._hvac_mode
+
+    @property
+    def is_on_part_running(self) -> bool | None:
+        """Whether the underlying is in its commanded ON cycle part, if known."""
+        return None
 
     @property
     def should_device_be_active(self) -> bool | None:
@@ -380,7 +404,41 @@ class UnderlyingSwitch(UnderlyingEntity):
         self._should_be_on = False
 
         # true if the on part of the cycle is running. Off if the off part is running
-        self._is_on_part_running = False
+        self._is_on_part_running: bool | None = None
+
+    def _get_observed_state(self) -> bool | None:
+        """Decode the cached state using the configured logical command values."""
+        state = self._state_manager.get_state(self._entity_id)
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
+
+        on_state = self._on_command.get("state")
+        off_state = self._off_command.get("state")
+        if on_state == off_state:
+            return None
+        if state.state == on_state:
+            return True
+        if state.state == off_state:
+            return False
+        return None
+
+    def _adopt_observed_state_if_unset(self) -> bool:
+        """Adopt the current logical observation once, without issuing a command."""
+        if self._is_on_part_running is not None:
+            return False
+
+        observed_state = self._get_observed_state()
+        if observed_state is None:
+            return False
+
+        self._is_on_part_running = observed_state
+        return True
+
+    @overrides
+    async def _underlying_changed(self, entity_id: str, new_state: Optional[State], old_state: Optional[State] = None):
+        """Adopt the first known logical state without sending a command."""
+        self._adopt_observed_state_if_unset()
+        await super()._underlying_changed(entity_id, new_state, old_state)
 
     @overrides
     @property
@@ -399,15 +457,16 @@ class UnderlyingSwitch(UnderlyingEntity):
         self._keep_alive.set_async_action(self._keep_alive_callback)
 
     # @overrides this breaks some unit tests TypeError: object MagicMock can't be used in 'await' expression
-    async def set_hvac_mode(self, hvac_mode: VThermHvacMode) -> bool:
+    async def set_hvac_mode(self, hvac_mode: VThermHvacMode, command_cause: str | None = None) -> bool:
         """Set the HVACmode. Returns true if something have change"""
 
         if hvac_mode == VThermHvacMode_OFF:
-            if self.is_device_active:
+            # Also when a turn_on is still in flight: HA may still show the switch off
+            if self.is_device_active is True or self._is_on_part_running is True:
                 await self.turn_off()
 
         if self.hvac_mode != hvac_mode:
-            await super().set_hvac_mode(hvac_mode)
+            await super().set_hvac_mode(hvac_mode, command_cause=command_cause)
             self._calculate_should_be_on()
             return True
         else:
@@ -425,16 +484,16 @@ class UnderlyingSwitch(UnderlyingEntity):
         return self._calculate_should_be_on()
 
     @property
+    def is_on_part_running(self) -> bool | None:
+        """Whether the switch is in its commanded ON cycle part, if known."""
+        return self._is_on_part_running
+
+    @property
     def is_device_active(self) -> bool | None:
         """If the toggleable device is currently active."""
         if not self.is_initialized:
             return None
-        state = self._state_manager.get_state(self._entity_id)
-        if state is None:
-            return None
-
-        is_on = state.state == self._on_command.get("state")
-        return is_on
+        return self._get_observed_state()
 
     async def check_initial_state(self):
         """Prevent the underlying to be on but thermostat is off"""
@@ -453,11 +512,11 @@ class UnderlyingSwitch(UnderlyingEntity):
     async def _keep_alive_callback(self):
         """Keep alive: Turn on if already turned on, turn off if already turned off."""
         timer = self._keep_alive.backoff_timer
+        if self._is_on_part_running is None:
+            return
+
         state: State | None = self._hass.states.get(self._entity_id)
-        # Normal, expected state.state values are "on" and "off". An absent
-        # underlying MQTT switch was observed to produce either state == None
-        # or state.state == STATE_UNAVAILABLE ("unavailable").
-        if state is None or state.state == STATE_UNAVAILABLE:
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             if timer.is_ready():
                 _LOGGER.warning(
                     "%s - Entity %s is not available (state: %s). Will keep trying " "keep alive calls, but won't log this condition every time.",
@@ -465,16 +524,12 @@ class UnderlyingSwitch(UnderlyingEntity):
                     self._entity_id,
                     state.state if state else "None",
                 )
-        else:
-            if timer.in_progress:
-                timer.reset()
-                _LOGGER.warning(
-                    "%s - Entity %s has recovered (state: %s).",
-                    self,
-                    self._entity_id,
-                    state.state,
-                )
-            await (self.turn_on() if self._is_on_part_running else self.turn_off())
+            return
+
+        if timer.in_progress:
+            timer.reset()
+            _LOGGER.warning("%s - Entity %s has recovered (state: %s).", self, self._entity_id, state.state)
+        await (self.turn_on() if self._is_on_part_running else self.turn_off())
 
     def build_command(self, use_on: bool) -> Tuple[str, Dict[str, str]]:
         """Build a command and returns a command and a dict as data"""
@@ -509,8 +564,6 @@ class UnderlyingSwitch(UnderlyingEntity):
         """Turn heater toggleable device off."""
         self._keep_alive.cancel()  # Cancel early to avoid a turn_on/turn_off race condition
         if self.is_command_blocked(self._domain, self._off_command.get("command")):
-            # Inhibited (gate closed), the VTherm is off: release its central power reservation.
-            # Not while EXIT_RECONCILING: the reconciliation may have reserved it.
             if self._thermostat.inhibition_manager.command_gate is CommandGate.CLOSED:
                 self._thermostat.power_manager.sub_power_consumption_to_central_power_manager(self.power_reservation_key)
             return
@@ -518,15 +571,12 @@ class UnderlyingSwitch(UnderlyingEntity):
 
         command = self._off_command.get("command")
         data = self._off_command.get("data")
-
-        # This may fails if called after shutdown
         try:
             try:
-                self._thermostat.power_manager.sub_power_consumption_to_central_power_manager(
-                    self.power_reservation_key
-                )
+                self._thermostat.power_manager.sub_power_consumption_to_central_power_manager(self.power_reservation_key)
                 _LOGGER.debug("%s - Sending command %s with data=%s", self, command, data)
                 await self._hass.services.async_call(self._domain, command, data)
+                self._last_command_sent_datetime = self._thermostat.now
                 self._is_on_part_running = False
                 self._keep_alive.set_async_action(self._keep_alive_callback)
             except Exception:
@@ -544,19 +594,20 @@ class UnderlyingSwitch(UnderlyingEntity):
 
         if not await self.check_overpowering():
             self._thermostat.requested_state.force_changed()
-            await self._thermostat.update_states(force=True)
-
+            if self._thermostat.proportional_function == PROPORTIONAL_FUNCTION_TPI:
+                await self._thermostat.update_states(force=True, _control_heating=False)
+            else:
+                await self._thermostat.update_states(force=True)
             return False
 
         command = self._on_command.get("command")
         data = self._on_command.get("data")
         try:
             try:
-                self._thermostat.power_manager.add_power_consumption_to_central_power_manager(
-                    self.power_reservation_key
-                )
+                self._thermostat.power_manager.add_power_consumption_to_central_power_manager(self.power_reservation_key)
                 _LOGGER.debug("%s - Sending command %s with data=%s", self, command, data)
                 await self._hass.services.async_call(self._domain, command, data)
+                self._last_command_sent_datetime = self._thermostat.now
                 self._is_on_part_running = True
                 self._keep_alive.set_async_action(self._keep_alive_callback)
                 return True
@@ -576,7 +627,9 @@ class UnderlyingSwitch(UnderlyingEntity):
     @overrides
     async def async_inhibition_resync(self):
         """The dropped commands left the keep-alive cancelled. Follow the real state"""
-        self._is_on_part_running = self.is_device_active is True
+        observed_state = self.is_device_active
+        if observed_state is not None:
+            self._is_on_part_running = observed_state
         self.on_inhibition_gate_opened()
 
     @overrides
@@ -595,10 +648,9 @@ class UnderlyingSwitch(UnderlyingEntity):
     async def check_and_repair(self) -> bool:
         """Check if the underlying device state matches the desired state and repair if needed.
         Returns True if a repair was performed."""
+
         should_be_on = self._is_on_part_running
         is_on = self.is_device_active
-
-        _LOGGER.debug("%s - Checking if underlying switch state needs repair. should_be_on=%s, is_on=%s", self, should_be_on, is_on)
 
         if should_be_on is None or is_on is None:
             return False
@@ -607,11 +659,26 @@ class UnderlyingSwitch(UnderlyingEntity):
             return False
 
         if should_be_on:
+            if self._thermostat.hvac_mode == HVACMode.OFF:
+                _LOGGER.debug(
+                    "%s - Skipping switch ON repair because thermostat HVAC mode is OFF (expected=%s, observed=%s)",
+                    self,
+                    should_be_on,
+                    is_on,
+                )
+                return False
+            if self._thermostat.on_percent == 0:
+                _LOGGER.debug(
+                    "%s - Skipping switch ON repair because thermostat demand is zero (expected=%s, observed=%s)",
+                    self,
+                    should_be_on,
+                    is_on,
+                )
+                return False
             await self.turn_on()
-            return True
         else:
             await self.turn_off()
-            return True
+        return True
 
 
 # ----------------------------------------------------------------
@@ -636,6 +703,7 @@ class UnderlyingClimate(UnderlyingEntity):
         )
         self._hvac_mode_mapping: Dict[str, str] = {}
         self._last_sent_temperature: Optional[float] = None
+        self._last_off_sent_datetime: Optional[datetime] = None
         self._cancel_set_fan_mode_later: Optional[Callable[[], None]] = None
         self._cancel_set_temperature_later: Optional[Callable[[], None]] = None
         self._min_sync_entity: float = None
@@ -692,11 +760,13 @@ class UnderlyingClimate(UnderlyingEntity):
 
         return hvac_mode
 
-    async def set_hvac_mode(self, hvac_mode: VThermHvacMode) -> bool:
+    async def set_hvac_mode(self, hvac_mode: VThermHvacMode, command_cause: str | None = None) -> bool:
         """Set the HVACmode of the underlying climate. Returns true if something have change"""
+        operation = command_context(self, command_cause)
         hvac_mode = self._thermostat.get_underlying_hvac_mode(hvac_mode)
         state = self._state_manager.get_state(self._entity_id)
         if state is None:
+            await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.BLOCKED, operation)
             return False
 
         # Apply HVAC mode mapping before sending to underlying
@@ -708,10 +778,16 @@ class UnderlyingClimate(UnderlyingEntity):
                 self,
                 hvac_mode,
             )
+            await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.ALREADY_IN_PLACE, operation)
             return False
 
         # When turning on a climate, check that power is available (use original mode for this check)
         if hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL) and not await self.check_overpowering():
+            await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.SHED, operation)
+            return False
+
+        if operation is not None and self.is_command_blocked(CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE):
+            await async_report_climate_command(self, UnderlyingCommandKind.HVAC_MODE, str(hvac_mode), UnderlyingCommandOutcome.BLOCKED, operation)
             return False
 
         # Always cancel a pending delayed temperature resend, whatever the new mode is.
@@ -730,12 +806,17 @@ class UnderlyingClimate(UnderlyingEntity):
             mapped_hvac_mode,
             f" (mapped from {hvac_mode})" if mapped_hvac_mode != hvac_mode else "",
         )
+        # Set before sending: a device may report its own setpoint before the call returns
+        self._last_off_sent_datetime = self._thermostat.now if hvac_mode == VThermHvacMode_OFF else None
 
-        await self.hass_services_async_call(
-            CLIMATE_DOMAIN,
-            SERVICE_SET_HVAC_MODE,
-            data,
-        )
+        # Issue #2181 - notify external managers just before the command is really sent
+        if not self.is_command_blocked(CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE):
+            _LOGGER.debug("%s - calling the before-hvac-mode hook: hvac_mode=%s current=%s cause=%s", self, hvac_mode, state.state, command_cause)
+            await self._thermostat.external_manager.async_before_underlying_hvac_mode(self._entity_id, hvac_mode, state.state, command_cause)
+        else:
+            _LOGGER.debug("%s - before-hvac-mode hook not called: %s.%s is blocked", self, CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE)
+
+        await async_send_climate_command(self, SERVICE_SET_HVAC_MODE, data, operation)
 
         # if restart the climate, then resend the target temperature 2 sec later for lazy SonoffTRVZB
         if hvac_mode in (VThermHvacMode_HEAT, VThermHvacMode_COOL):
@@ -747,7 +828,8 @@ class UnderlyingClimate(UnderlyingEntity):
                 if temperature is None:
                     temperature = self._thermostat.target_temperature
                 if temperature is not None:
-                    await self.set_temperature(temperature, None, None)
+                    with restore_operation_context(self._thermostat, operation):
+                        await self.set_temperature(temperature, None, None, command_cause=command_cause)
 
             self._cancel_set_temperature_later = async_call_later(self._hass, resend_delay_sec, callback_resend_temp)
 
@@ -758,6 +840,7 @@ class UnderlyingClimate(UnderlyingEntity):
         """Send hvac_mode OFF, even if the underlying reports it is already off"""
         self._cancel_delayed_commands()
         self._hvac_mode = VThermHvacMode_OFF
+        self._last_off_sent_datetime = self._thermostat.now
         data = {ATTR_ENTITY_ID: self._entity_id, "hvac_mode": to_legacy_ha_hvac_mode(VThermHvacMode_OFF)}
         await self.hass_services_async_call(CLIMATE_DOMAIN, SERVICE_SET_HVAC_MODE, data)
 
@@ -810,7 +893,7 @@ class UnderlyingClimate(UnderlyingEntity):
             return None
 
         # Issue 1779 - if no hvac_action is available use a fake hvac_action based on temperature
-        hvac_action = state.attributes.get("hvac_action", None)
+        hvac_action = state.attributes.get(ATTR_HVAC_ACTION, None)
         if not hvac_action:
             hvac_action = self.hvac_action
 
@@ -843,22 +926,41 @@ class UnderlyingClimate(UnderlyingEntity):
             await self.set_hvac_mode(hvac_mode)
 
     async def _underlying_changed(self, entity_id: str, new_state: Optional[State], old_state: Optional[State] = None):
-        """Handle underlying state change notified by UnderlyingStateManager.
+        """Handle underlying state change notified by UnderlyingStateManager, then notify the plugins.
 
-        `new_state` may be None when the entity is removed/unavailable.
+        The state that completes the initialization is not an observation.
+        """
+        was_initialized = self.is_initialized
+        try:
+            await self._handle_climate_change(entity_id, new_state, old_state)
+        finally:
+            if was_initialized and (self._thermostat.accepts_external_demands or self._is_unavailable(new_state)):
+                await self._thermostat.external_manager.async_on_underlying_changed(self, old_state, new_state)
+
+    async def _handle_climate_change(self, entity_id: str, new_state: Optional[State], old_state: Optional[State]):
+        """`new_state` may be None when the entity is removed/unavailable.
         Runs the initial state checks when all underlying entities are initialized.
         """
         await super()._underlying_changed(entity_id, new_state, old_state)
-        if not self.is_initialized or new_state is None:
+        if new_state is None:
+            cancel_candidate = getattr(self._thermostat, "_cancel_underlying_temperature_candidate", None)
+            if callable(cancel_candidate):
+                cancel_candidate(self._entity_id)
+            return
+        if not self.is_initialized:
             return
 
         # Check if one attributes has changed that could impact the thermostat
         new_hvac_mode = VThermHvacMode(new_state.state)
         old_hvac_mode = VThermHvacMode(old_state.state) if old_state else None
-        new_hvac_action = new_state.attributes.get("hvac_action") if new_state.attributes else None
-        old_hvac_action = old_state.attributes.get("hvac_action") if old_state and old_state.attributes else None
-        new_fan_mode = new_state.attributes.get("fan_mode") if new_state.attributes else None
-        new_target_temp = new_state.attributes.get("temperature") if new_state.attributes else None
+        new_hvac_action = new_state.attributes.get(ATTR_HVAC_ACTION) if new_state.attributes else None
+        old_hvac_action = old_state.attributes.get(ATTR_HVAC_ACTION) if old_state and old_state.attributes else None
+        new_fan_mode = new_state.attributes.get(ATTR_FAN_MODE) if new_state.attributes else None
+        new_target_temp = new_state.attributes.get(ATTR_TEMPERATURE) if new_state.attributes else None
+        old_target_temp = old_state.attributes.get(ATTR_TEMPERATURE) if old_state and old_state.attributes else None
+
+        if new_target_temp is not None and not is_finite_number(new_target_temp):
+            new_target_temp = None
 
         # Ignore new target temperature when out of range
         if (
@@ -876,16 +978,8 @@ class UnderlyingClimate(UnderlyingEntity):
             )
             new_target_temp = None
 
-        under_temp_diff = 0
-        if new_target_temp is not None:
-            last_sent_temperature = self.last_sent_temperature or 0
-            under_temp_diff = new_target_temp - last_sent_temperature
-
-            # check the dtemp is > step
-            step = self._thermostat.target_temperature_step or 1
-            if -step < under_temp_diff < step:
-                under_temp_diff = 0
-                new_target_temp = None
+        if new_target_temp == old_target_temp:
+            new_target_temp = None
 
         # Forget event when the event holds no real changes
         if new_hvac_mode == self._thermostat.hvac_mode:
@@ -894,9 +988,6 @@ class UnderlyingClimate(UnderlyingEntity):
             new_hvac_action = None
         if new_fan_mode == self._thermostat.fan_mode:
             new_fan_mode = None
-        if under_temp_diff == 0:
-            new_target_temp = None
-
         if new_hvac_mode is None and new_hvac_action is None and new_target_temp is None and new_fan_mode is None:
             _LOGGER.debug(
                 "%s - a underlying state change event is received but no real change have been found. Forget the event",
@@ -995,13 +1086,19 @@ class UnderlyingClimate(UnderlyingEntity):
             data,
         )
 
-    async def set_temperature(self, temperature, max_temp, min_temp):
+    async def set_temperature(self, temperature, max_temp, min_temp, command_cause: str | None = None):
         """Set the target temperature"""
+        operation = command_context(self, command_cause)
         if not self.is_initialized:
+            await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, temperature, UnderlyingCommandOutcome.BLOCKED, operation)
             return
 
         # Issue 508 we have to take care of service set_temperature or set_range
         target_temp = self.clamp_sent_value(temperature)
+        if operation is not None and operation.demand_id is not None and not operation.is_deferred and self.underlying_target_temperature == target_temp:
+            self._last_sent_temperature = target_temp
+            await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, target_temp, UnderlyingCommandOutcome.ALREADY_IN_PLACE, operation)
+            return False
         data = {
             ATTR_ENTITY_ID: self._entity_id,
         }
@@ -1019,31 +1116,42 @@ class UnderlyingClimate(UnderlyingEntity):
         if self.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE_RANGE:
             data.update(
                 {
-                    "target_temp_high": target_temp,
-                    "target_temp_low": target_temp,
+                    ATTR_TARGET_TEMP_HIGH: target_temp,
+                    ATTR_TARGET_TEMP_LOW: target_temp,
                 }
             )
 
         if self.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE:
-            data["temperature"] = target_temp
+            data[ATTR_TEMPERATURE] = target_temp
 
-        try:
-            await self.hass_services_async_call(
-                CLIMATE_DOMAIN,
-                SERVICE_SET_TEMPERATURE,
-                data,
-            )
-        except Exception as ex:
-            _LOGGER.error("%s - Error while sending set_temperature: %s", self, ex)
-            raise ex
+        if self.is_command_blocked(CLIMATE_DOMAIN, SERVICE_SET_TEMPERATURE):
+            await async_report_climate_command(self, UnderlyingCommandKind.TARGET_TEMPERATURE, target_temp, UnderlyingCommandOutcome.BLOCKED, operation)
+            return False
 
         self._last_sent_temperature = target_temp
+        await async_send_climate_command(self, SERVICE_SET_TEMPERATURE, data, operation)
+
         _LOGGER.debug("%s - Last_sent_temperature is now: %s", self, self._last_sent_temperature)
+
+        return True
 
     @property
     def last_sent_temperature(self) -> float | None:
         """Get the last send temperature. None if no temperature have been sent yet"""
         return self._last_sent_temperature
+
+    def mark_temperature_as_sent(self, temperature: float):
+        self._last_sent_temperature = temperature
+
+    @property
+    def last_off_sent_at(self) -> datetime | None:
+        """Last time OFF was sent to this underlying, None if never"""
+        return self._last_off_sent_datetime
+
+    @property
+    def commanded_hvac_mode(self) -> VThermHvacMode | None:
+        """The HVAC mode last applied by the core to this underlying"""
+        return self._hvac_mode
 
     @property
     def hvac_action(self) -> HVACAction | None:
@@ -1099,57 +1207,57 @@ class UnderlyingClimate(UnderlyingEntity):
         """Get the fan_mode of the underlying"""
         if not self.is_initialized or self.supported_features & ClimateEntityFeature.FAN_MODE == 0:
             return None
-        return self.get_underlying_attribute("fan_mode")
+        return self.get_underlying_attribute(ATTR_FAN_MODE)
 
     @property
     def swing_mode(self) -> str | None:
         """Get the swing_mode of the underlying"""
         if not self.is_initialized or self.supported_features & ClimateEntityFeature.SWING_MODE == 0:
             return None
-        return self.get_underlying_attribute("swing_mode")
+        return self.get_underlying_attribute(ATTR_SWING_MODE)
 
     @property
     def swing_horizontal_mode(self) -> str | None:
         """Get the swing_horizontal_mode of the underlying"""
-        return self.get_underlying_attribute("swing_horizontal_mode")
+        return self.get_underlying_attribute(ATTR_SWING_HORIZONTAL_MODE)
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
         """Get the supported features of the climate"""
-        return self.get_underlying_attribute("supported_features") or ClimateEntityFeature(0)
+        return self.get_underlying_attribute(ATTR_SUPPORTED_FEATURES) or ClimateEntityFeature(0)
 
     @property
     def hvac_modes(self) -> list[VThermHvacMode]:
         """Get the hvac_modes"""
         if not self.is_initialized:
             return []
-        return self.get_underlying_attribute("hvac_modes")
+        return self.get_underlying_attribute(ATTR_HVAC_MODES)
 
     @property
     def current_humidity(self) -> float | None:
         """Get the humidity"""
-        return self.get_underlying_attribute("current_humidity")
+        return self.get_underlying_attribute(ATTR_CURRENT_HUMIDITY)
 
     @property
     def fan_modes(self) -> list[str]:
         """Get the fan_modes"""
         if not self.is_initialized or self.supported_features & ClimateEntityFeature.FAN_MODE == 0:
             return []
-        return self.get_underlying_attribute("fan_modes")
+        return self.get_underlying_attribute(ATTR_FAN_MODES)
 
     @property
     def swing_modes(self) -> list[str]:
         """Get the swing_modes"""
         if not self.is_initialized or self.supported_features & ClimateEntityFeature.SWING_MODE == 0:
             return []
-        return self.get_underlying_attribute("swing_modes")
+        return self.get_underlying_attribute(ATTR_SWING_MODES)
 
     @property
     def swing_horizontal_modes(self) -> list[str]:
         """Get the swing_horizontal_modes"""
         if not self.is_initialized or self.supported_features & ClimateEntityFeature.SWING_HORIZONTAL_MODE == 0:
             return []
-        return self.get_underlying_attribute("swing_horizontal_modes")
+        return self.get_underlying_attribute(ATTR_SWING_HORIZONTAL_MODES)
 
     @property
     def temperature_unit(self) -> str:
@@ -1157,29 +1265,31 @@ class UnderlyingClimate(UnderlyingEntity):
         return self.get_underlying_attribute("temperature_unit") or UnitOfTemperature.CELSIUS
 
     @property
-    def min_temp(self) -> str:
+    def min_temp(self) -> float | None:
         """Get the min_temp"""
-        return self.get_underlying_attribute("min_temp")
+        return self.get_underlying_attribute(ATTR_MIN_TEMP)
 
     @property
-    def max_temp(self) -> str:
+    def max_temp(self) -> float | None:
         """Get the max_temp"""
-        return self.get_underlying_attribute("max_temp")
+        return self.get_underlying_attribute(ATTR_MAX_TEMP)
 
     @property
-    def target_temperature_step(self) -> float:
+    def target_temperature_step(self) -> float | None:
         """Get the target_temperature_step"""
-        return self.get_underlying_attribute("target_temperature_step")
+        return self.get_underlying_attribute(ATTR_TARGET_TEMP_STEP)
 
     @property
-    def target_temperature_high(self) -> float:
+    def target_temperature_high(self) -> float | None:
         """Get the target_temperature_high"""
-        return self.get_underlying_attribute("target_temperature_high")
+        # Not implemented in VTherm, always returns None
+        return None
 
     @property
-    def target_temperature_low(self) -> float:
+    def target_temperature_low(self) -> float | None:
         """Get the target_temperature_low"""
-        return self.get_underlying_attribute("target_temperature_low")
+        # Not implemented in VTherm, always returns None
+        return None
 
     @property
     def underlying_target_temperature(self) -> float:
@@ -1187,19 +1297,19 @@ class UnderlyingClimate(UnderlyingEntity):
         value = self.get_underlying_attribute("target_temperature")
         if value is not None:
             return value
-        return self.get_underlying_attribute("temperature")
+        return self.get_underlying_attribute(ATTR_TEMPERATURE)
 
     @property
     def underlying_current_temperature(self) -> float | None:
         """Get the underlying current_temperature if it exists
         and if initialized"""
-        return self.get_underlying_attribute("current_temperature")
+        return self.get_underlying_attribute(ATTR_CURRENT_TEMPERATURE)
 
     @property
     def underlying_hvac_action(self) -> HVACAction | None:
         """Get the underlying hvac_action if it exists
         and if initialized"""
-        return self.get_underlying_attribute("hvac_action")
+        return self.get_underlying_attribute(ATTR_HVAC_ACTION)
 
     @property
     def is_aux_heat(self) -> bool:
@@ -1217,11 +1327,7 @@ class UnderlyingClimate(UnderlyingEntity):
 
     @overrides
     def clamp_sent_value(self, value) -> float:
-        """Try to adapt the target temp value to the min_temp / max_temp found
-        in the underlying entity (if any)"""
-        min_val = None
-        max_val = None
-
+        """Adapt the target temperature to the device's setpoint step and bounds."""
         if not self.is_initialized:
             raise RuntimeError(f"{self} - cannot cap sent value because underlying is not initialized")
             # return value
@@ -1231,18 +1337,22 @@ class UnderlyingClimate(UnderlyingEntity):
         # because HA's climate component normalizes them via show_temp() before storing.
         # No unit conversion is needed here.
 
-        if self.min_temp is not None:
-            min_val = self.min_temp
-            max_val = self.max_temp
+        min_val = self.min_temp
+        max_val = self.max_temp
+        new_value = self.adapt_to_device_step(value)
 
-            new_value = max(min_val, min(value, max_val))
-        else:
-            _LOGGER.debug("%s - no min and max attributes on underlying", self)
-            new_value = value
+        if min_val is not None:
+            new_value = max(min_val, new_value)
+        if max_val is not None:
+            max_step_value = self.adapt_to_device_step(max_val)
+            step = self.target_temperature_step
+            if max_step_value > max_val and step is not None:
+                max_step_value = round(max_step_value - step, 6)
+            new_value = min(new_value, max_step_value)
 
         if new_value != value:
             _LOGGER.info(
-                "%s - Target temp have been updated due min, max of the underlying entity. new_value=%.0f value=%.0f min=%.0f max=%.0f",
+                "%s - Target temperature adapted to device constraints. new_value=%s value=%s min=%s max=%s",
                 self,
                 new_value,
                 value,
@@ -1251,6 +1361,14 @@ class UnderlyingClimate(UnderlyingEntity):
             )
 
         return new_value
+
+    def adapt_to_device_step(self, value: float) -> float:
+        """Round to the device's step relative to its minimum temperature, if known."""
+        step = self.target_temperature_step
+        if step is None or not math.isfinite(step) or step <= 0:
+            return value
+        base = self.min_temp or 0.0
+        return round(base + round_to_nearest(value - base, step), 6)
 
     def set_min_max_step_sync_entity(
         self,
@@ -1280,13 +1398,6 @@ class UnderlyingClimate(UnderlyingEntity):
         if str(expected_hvac_mode) == str(under_hvac_mode):
             return False
 
-        if self._thermostat.now < self._last_command_sent_datetime + timedelta(seconds=resend_delay_sec):
-            _LOGGER.debug(
-                "%s - Skipping climate state repair while waiting for the last command to be applied",
-                self,
-            )
-            return False
-
         # Only count a repair if something has really been sent
         return await self.set_hvac_mode(hvac_mode)
 
@@ -1311,6 +1422,9 @@ class UnderlyingClimate(UnderlyingEntity):
 class UnderlyingValve(UnderlyingEntity):
     """Represent a underlying switch"""
 
+    # Time to wait after a command before a repair. None: resend_delay_sec. A plugin may ask for more.
+    _repair_wait_sec: float | None = None
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -1328,7 +1442,7 @@ class UnderlyingValve(UnderlyingEntity):
         super().__init__(
             hass=hass,
             thermostat=thermostat,
-            entity_type=UnderlyingEntityType.VALVE,
+            entity_type=entity_type,
             entity_id=valve_entity_id,
         )
         self._hvac_mode = None
@@ -1387,7 +1501,7 @@ class UnderlyingValve(UnderlyingEntity):
                 self._last_sent_opening_value or 9999,
                 self._entity_id,
             )
-            await self.send_percent_open()
+            await self.send_percent_open(cause=ValveCommandCause.STARTUP)
         elif not should_device_be_active and is_device_active:
             _LOGGER.info(
                 "%s - The valve should not be active (percent_open=%.0f), but the underlying valve is open (current_valve_opening=%.0f). Closing valve %s",
@@ -1398,10 +1512,10 @@ class UnderlyingValve(UnderlyingEntity):
             )
             self._percent_open = self._get_controlled_percent(0)
             self._raw_percent_open = 0
-            await self.send_percent_open()
+            await self.send_percent_open(cause=ValveCommandCause.STARTUP)
 
-    async def send_percent_open(self, fixed_value: int = None):
-        """Send the percent open to the underlying valve"""
+    async def send_percent_open(self, fixed_value: int = None, cause: ValveCommandCause = ValveCommandCause.REGULATION):  # pylint: disable=unused-argument
+        """Send the percent open to the underlying valve. The cause is only used by valve-regulation underlyings"""
         # This may fails if called after shutdown
         value = self._percent_open if fixed_value is None else fixed_value
         await self.send_value_to_number(self._entity_id, value)
@@ -1415,7 +1529,7 @@ class UnderlyingValve(UnderlyingEntity):
         self._percent_open = self._get_controlled_percent(0)
         self._raw_percent_open = 0
         if is_active:
-            await self.send_percent_open()
+            await self.send_percent_open(cause=ValveCommandCause.TURN_OFF)
 
     async def turn_on(self):
         """Nothing to do for Valve because it cannot be turned on"""
@@ -1426,7 +1540,7 @@ class UnderlyingValve(UnderlyingEntity):
         """Close the valve, even if it reports it is already closed"""
         self._percent_open = self._get_controlled_percent(0)
         self._raw_percent_open = 0
-        await self.send_percent_open()
+        await self.send_percent_open(cause=ValveCommandCause.TURN_OFF)
 
     @overrides
     async def async_inhibition_resync(self):
@@ -1435,11 +1549,15 @@ class UnderlyingValve(UnderlyingEntity):
         self._last_sent_opening_value = current
         self._percent_open = round(current) if current is not None else None
 
-    async def set_hvac_mode(self, hvac_mode: VThermHvacMode) -> bool:
+    async def set_hvac_mode(self, hvac_mode: VThermHvacMode, command_cause: str | None = None) -> bool:
         """Set the HVACmode. Returns true if something have change"""
 
-        if hvac_mode == VThermHvacMode_OFF and self.is_device_active:
-            await self.turn_off()
+        if hvac_mode == VThermHvacMode_OFF:
+            self._raw_percent_open = 0
+            if self.is_device_active:
+                await self.turn_off()
+            elif self.is_initialized:
+                self._percent_open = self._get_controlled_percent(0)
 
         if hvac_mode != VThermHvacMode_OFF and not self.is_device_active:
             await self.turn_on()
@@ -1550,27 +1668,32 @@ class UnderlyingValve(UnderlyingEntity):
 
     @overrides
     async def check_and_repair(self) -> bool:
-        """Check if the valve opening matches the last sent value and repair if needed.
+        """Check if the valve opening matches the expected value and repair if needed.
         Returns True if a repair was performed."""
-        last_sent = self._last_sent_opening_value
+        if self._hvac_mode == VThermHvacMode_OFF and not self.is_device_active:
+            return False
+
+        expected_opening = self._percent_open if self._hvac_mode == VThermHvacMode_OFF else self._last_sent_opening_value
         current = self.current_valve_opening
 
-        if last_sent is None or current is None:
+        if expected_opening is None or current is None:
             return False
 
-        _LOGGER.debug("%s - Checking if underlying valve state needs repair. last_sent=%s, current=%s", self, last_sent, current)
+        _LOGGER.debug("%s - Checking if underlying valve state needs repair. expected=%s, current=%s", self, expected_opening, current)
 
-        if abs(current - last_sent) <= 0.5:
+        if abs(current - expected_opening) <= 0.5:
             return False
 
-        if self._thermostat.now < self._last_command_sent_datetime + timedelta(seconds=resend_delay_sec):
+        # Only a plugin can ask for a wait here.
+        # Without a plugin, the grace period is applied by the repair manager, not by a direct check.
+        if self._repair_wait_sec is not None and self._thermostat.now < self._last_command_sent_datetime + timedelta(seconds=self._repair_wait_sec):
             _LOGGER.debug(
                 "%s - Skipping valve state repair while waiting for the last command to be applied",
                 self,
             )
             return False
 
-        await self.send_percent_open()
+        await self.send_percent_open(cause=ValveCommandCause.REPAIR)
         return True
 
     @property
@@ -1617,11 +1740,15 @@ class UnderlyingValveRegulation(UnderlyingValve):
         self._opening_threshold: int = opening_threshold
         self._seed_attempted_targets: set[str] = set()
         self._seed_diagnostics: dict[str, str] = {}
+        # What the last command was: the degree computed by the core, the one finally sent, and whether a plugin wrote the valve
+        self._last_core_opening: int | None = None
+        self._last_final_opening: int | None = None
+        self._last_write_handled: bool = False
 
         if self._min_opening_degree >= self._max_opening_degree:
             self._min_opening_degree = self._opening_threshold
             _LOGGER.error(
-                "min_opening_degree must be less than the max value of the opening degree of the entity {self._opening_degree_entity_id}. Value has been defaulted to opening threshold ({self._opening_threshold})"
+                f"min_opening_degree must be less than the max value of the opening degree of the entity {self._opening_degree_entity_id}. Value has been defaulted to opening threshold ({self._opening_threshold})"
             )
 
     @overrides
@@ -1635,7 +1762,7 @@ class UnderlyingValveRegulation(UnderlyingValve):
 
         if self._thermostat.is_sleeping:
             self._percent_open = 100
-            await self.send_percent_open()
+            await self.send_percent_open(cause=ValveCommandCause.STARTUP)
             return
 
         hvac_mode = self._thermostat.vtherm_hvac_mode
@@ -1661,14 +1788,14 @@ class UnderlyingValveRegulation(UnderlyingValve):
             if self._thermostat.is_sleeping:
                 self._percent_open = 100
                 _LOGGER.debug("%s - is sleeping, setting percent_open to 100", self)
-                await self.send_percent_open()
+                await self.send_percent_open(cause=ValveCommandCause.STARTUP)
             else:
                 calculated_percent = self._thermostat.valve_open_percent
                 if calculated_percent is not None and calculated_percent > 0:
                     # TPI says heating is needed — respect the calculated value
                     self._percent_open = calculated_percent
                     _LOGGER.debug("%s - TPI says %.0f%% heating needed — opening valve", self, calculated_percent)
-                    await self.send_percent_open()
+                    await self.send_percent_open(cause=ValveCommandCause.STARTUP)
                 else:
                     # TPI says 0% (no heating needed) — do not open the valve here.
                     # The normal startup flow will send the correct 0% command separately.
@@ -1687,7 +1814,7 @@ class UnderlyingValveRegulation(UnderlyingValve):
             )
             self._percent_open = self._opening_threshold
             _LOGGER.debug("%s - off and not sleeping, setting percent_open to %d", self, self._percent_open)
-            await self.send_percent_open()
+            await self.send_percent_open(cause=ValveCommandCause.STARTUP)
             # await self._climate_underlying.set_hvac_mode(hvac_mode)
 
     def startup(self):
@@ -1827,8 +1954,16 @@ class UnderlyingValveRegulation(UnderlyingValve):
                 max_opening_degree=self._max_opening_degree,
                 opening_threshold=self._opening_threshold,
             )
+            # A plugin may have changed the degree the core computed for this percent: the final value is the expected one
+            check_closing = True
+            if self._last_final_opening is not None and self._last_core_opening == opening_degree:
+                if self._last_final_opening != opening_degree:
+                    opening_degree = self._last_final_opening
+                    closing_degree = 100 - opening_degree
+                # a plugin which wrote the valve itself is also responsible for the closing degree
+                check_closing = not self._last_write_handled
             closing_state = self._state_manager.get_state(self._closing_degree_entity_id) if self.has_closing_degree_entity else None
-            if current != opening_degree or (self.has_closing_degree_entity and get_safe_float_value(closing_state.state if closing_state else None) != closing_degree):
+            if current != opening_degree or (check_closing and self.has_closing_degree_entity and get_safe_float_value(closing_state.state if closing_state else None) != closing_degree):
                 self._percent_open = None
 
     @property
@@ -1855,7 +1990,7 @@ class UnderlyingValveRegulation(UnderlyingValve):
         """
         return raw_percent
 
-    async def send_percent_open(self, fixed_value: int = None):
+    async def send_percent_open(self, fixed_value: int = None, cause: ValveCommandCause = ValveCommandCause.REGULATION):
         """Send the percent open to the underlying valve"""
         # Caclulate percent_open
         value = self._percent_open if fixed_value is None else fixed_value
@@ -1866,19 +2001,116 @@ class UnderlyingValveRegulation(UnderlyingValve):
             max_opening_degree=self._max_opening_degree,
             opening_threshold=self._opening_threshold,
         )
+        requested_opening_degree = opening_degree
+        handled = False
+        settle_sec: float | None = None
 
-        # Send opening_degree in UnderlyingValve
-        await super().send_percent_open(opening_degree)
+        # A plugin may change the opening degree, or write the valve itself. Nothing is asked when the gate blocks the write.
+        if not self._is_write_blocked():
+            opening_degree, handled, settle_sec = await self._thermostat.external_manager.async_before_valve_write(
+                ValveWriteRequest(
+                    climate_entity_id=self._climate_underlying.entity_id,
+                    opening_degree_entity_id=self._opening_degree_entity_id,
+                    closing_degree_entity_id=self._closing_degree_entity_id if self.has_closing_degree_entity else None,
+                    percent_open=int(value or 0),
+                    opening_degree=opening_degree,
+                    requested_opening_degree=requested_opening_degree,
+                    max_opening_degree=self._max_opening_degree,
+                    hvac_mode=str(self._thermostat.vtherm_hvac_mode),
+                    cause=cause,
+                )
+            )
+            if opening_degree != requested_opening_degree:
+                closing_degree = 100 - opening_degree
 
-        if self.has_closing_degree_entity:
-            await self.send_value_to_number(self._closing_degree_entity_id, closing_degree)
+            self._last_core_opening = requested_opening_degree
+            self._last_final_opening = opening_degree
+            self._last_write_handled = handled
+        else:
+            self._last_core_opening = None
+            self._last_final_opening = None
+            self._last_write_handled = False
+
+        if handled:
+            # The plugin writes the valve: the core only remembers the value the valve will end at
+            self._last_sent_opening_value = opening_degree
+        else:
+            # Send opening_degree in UnderlyingValve
+            await super().send_percent_open(opening_degree)
+
+            if self.has_closing_degree_entity:
+                await self.send_value_to_number(self._closing_degree_entity_id, closing_degree)
+
+        # The repair waits for the end of the command, as a plugin announced it
+        if handled or settle_sec is not None:
+            self._repair_wait_sec = settle_sec if settle_sec is not None else resend_delay_sec
+            self._last_command_sent_datetime = self._thermostat.now
+        else:
+            self._repair_wait_sec = None
 
         _LOGGER.debug(
-            "%s - valve regulation - I have sent opening_degree=%s closing_degree=%s",
+            "%s - valve regulation - I have sent opening_degree=%s closing_degree=%s (handled by a plugin: %s)",
             self,
             opening_degree,
             closing_degree,
+            handled,
         )
+
+        await self._notify_valve_command(
+            value,
+            opening_degree,
+            closing_degree if self.has_closing_degree_entity else None,
+            cause,
+            requested_opening_degree=requested_opening_degree if opening_degree != requested_opening_degree else None,
+            written_by_plugin=handled,
+        )
+
+    def _is_write_blocked(self) -> bool:
+        """True when the inhibition gate drops the commands to the opening degree entity"""
+        return self.is_command_blocked(self._opening_degree_entity_id.split(".")[0], SERVICE_SET_VALUE)
+
+    async def _notify_valve_command(
+        self,
+        percent_open: int,
+        opening_degree: int,
+        closing_degree: int | None,
+        cause: ValveCommandCause,
+        requested_opening_degree: int | None = None,
+        written_by_plugin: bool = False,
+    ) -> None:
+        """Issue #2181 - notify external managers that a valve command was sent"""
+        # The inhibition gate drops the number.set_value commands: nothing was sent, nothing to notify
+        if self._is_write_blocked():
+            _LOGGER.debug("%s - after-valve-command hook not called: %s.%s is blocked", self, self._opening_degree_entity_id.split(".")[0], SERVICE_SET_VALUE)
+            return
+        _LOGGER.debug(
+            "%s - calling the after-valve-command hook: cause=%s percent_open=%s opening_degree=%s closing_degree=%s hvac_mode=%s",
+            self,
+            cause,
+            percent_open,
+            opening_degree,
+            closing_degree,
+            self._thermostat.vtherm_hvac_mode,
+        )
+        await self._thermostat.external_manager.async_after_valve_command(
+            ValveCommand(
+                climate_entity_id=self._climate_underlying.entity_id,
+                opening_degree_entity_id=self._opening_degree_entity_id,
+                closing_degree_entity_id=self._closing_degree_entity_id if self.has_closing_degree_entity else None,
+                percent_open=int(percent_open or 0),
+                opening_degree=opening_degree,
+                closing_degree=closing_degree,
+                hvac_mode=str(self._thermostat.vtherm_hvac_mode),
+                cause=cause,
+                requested_opening_degree=requested_opening_degree,
+                written_by_plugin=written_by_plugin,
+            )
+        )
+
+    @property
+    def climate_entity_id(self) -> str:
+        """The entity id of the climate driven by this valve regulation"""
+        return self._climate_underlying.entity_id
 
     @property
     def opening_degree_entity_id(self) -> str:
@@ -1950,7 +2182,7 @@ class UnderlyingValveRegulation(UnderlyingValve):
         """Turn valve off. In that context it means set the valve to the minimum opening degree."""
         _LOGGER.debug("%s - Stopping underlying entity %s", self, self._entity_id)
         self._percent_open = 0
-        await self.send_percent_open()
+        await self.send_percent_open(cause=ValveCommandCause.TURN_OFF)
         await self._climate_underlying.set_hvac_mode(VThermHvacMode_OFF)
 
 T = TypeVar("T", bound=UnderlyingEntity)

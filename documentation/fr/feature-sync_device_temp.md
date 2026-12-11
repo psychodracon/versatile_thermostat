@@ -18,8 +18,8 @@ Les deux modes de synchronisation disponibles sont :
 
 Le choix dépendra de ce que sait faire votre équipement sous-jacent.
 Par exemple :
-1. le Sonoff TRVZB sait faire les 2. Vous utiliserez soit l'offset de calibration via l'entité exposée avec un compas, ou la température externe nommée (`external_temperature_input`). Attention de positionner l'option `sensor_select` sur `external` dans ce cas,
-2. le Aqara W600 ne possède que l'entité de calibrage (l'icône est un compas par défaut)
+1. le [Sonoff TRVZB](https://www.versatile-thermostat.org/fr/devices/sonoff-trvzb/) sait faire les 2. Vous utiliserez soit l'offset de calibration via l'entité exposée avec un compas, ou la température externe nommée (`external_temperature_input`). Attention de positionner l'option `sensor_select` sur `external` dans ce cas,
+2. le [Aqara W600](https://www.versatile-thermostat.org/fr/devices/aqara-w600/) ne possède que l'entité de calibrage (l'icône est un compas par défaut)
 
 ## Pré-requis
 
@@ -78,6 +78,7 @@ VTherm :
 - Évite les oscillations dues à la compensation,
 - Fonctionne avec tous les équipements exposant une entité `number` de calibration,
 - La calibration est envoyée à chaque réception d'une nouvelle température du capteur de la pièce indépendamment du cycle de calcul du _Vtherm_.
+- Si la température de la pièce ne change pas, le décalage est recalculé toutes les 30 minutes au cycle de calcul suivant et envoyé s'il diffère.
 
 ### Mode 2 : copie directe de la température externe
 
@@ -98,6 +99,7 @@ VTherm :
 - Fonctionne avec certains équipements qui acceptent le paramètre `external_temperature_input`,
 - L'équipement peut utiliser directement cette température pour sa régulation,
 - La température est envoyée à chaque réception d'une nouvelle température du capteur de la pièce indépendamment du cycle de calcul du _Vtherm_.
+- Si la température de la pièce ne change pas, la température est renvoyée toutes les 30 minutes au cycle de calcul suivant, pour qu'un équipement qui abandonne une température externe non rafraîchie (le Sonoff TRVZB revient à son capteur interne après environ 2 heures) continue de l'utiliser.
 
 
 **Inconvénients** :

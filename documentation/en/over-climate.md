@@ -7,12 +7,15 @@
     - [AC Mode](#ac-mode)
     - [Synchronization of the internal temperature of underlying entities](#synchronization-of-the-internal-temperature-of-underlying-entities)
     - [Self-Regulation](#self-regulation)
+    - [Valve regulation startup with write-only degrees](#valve-regulation-startup-with-write-only-degrees)
     - [Auto-Fan (Auto Ventilation)](#auto-fan-auto-ventilation)
     - [Compensating for the Internal Temperature of the Underlying Equipment](#compensating-for-the-internal-temperature-of-the-underlying-equipment)
   - [Specific Functions](#specific-functions)
-  - [Follow Underlying Temperature Changes](#follow-underlying-temperature-changes)
+  - [Next Step](#next-step)
 
 ## Prerequisites
+
+Devices that can be controlled by an `over_climate` _VTherm_ (air conditioners, heat pumps, TRVs...) are listed in the [device catalog](https://www.versatile-thermostat.org/en/devices/?type=climate), and the thermostatic valves in the [TRV catalog](https://www.versatile-thermostat.org/en/devices/?type=trv).
 
 The installation should look like this:
 
@@ -27,7 +30,7 @@ The installation should look like this:
 ## Configuration
 
 First, configure the main settings common to all _VTherms_ (see [main settings](base-attributes.md)).
-Then, click on the "Underlying Entities" option from the menu, and you will see this configuration page:
+Then, click on the "Underlyings" option from the menu, and you will see this configuration page:
 
 ![image](images/config-linked-entity2.png)
 
@@ -73,7 +76,7 @@ You can choose which ventilation level to activate from the following options: L
 Of course, your underlying equipment must have ventilation, and it must be controllable for this to work. If your equipment doesn't include the Turbo mode, the High mode will be used instead. Once the temperature difference becomes small again, the ventilation will switch to a "normal" mode, which depends on your equipment (in order): `Mute`, `Quiet`, `Auto`, `Low`. The first available mode for your equipment will be chosen.
 
 > ![Tip](images/tips.png) _*External plugin*_
-> An enhanced version of auto-fan is available as an external plugin. This plugin offers additional configuration options and finer control of automatic ventilation. Check the [plugins](https://www.versatile-thermostat.org/fr/plugins/) page to discover this plugin.
+> An enhanced version of auto-fan is available as an external plugin. This plugin offers additional configuration options and finer control of automatic ventilation. Check the [plugins](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_auto_fan_extended) page to discover this plugin.
 
 ### Compensating for the Internal Temperature of the Underlying Equipment
 
@@ -110,19 +113,22 @@ The specific functions that require configuration for this type of VTherm are:
 1. Auto-Start/Stop: Automatic start and stop of VTherm based on usage forecasts. This is described here: [auto-start/stop function](feature-auto-start-stop.md).
 2. If valve regulation is chosen, the TPI algorithm configuration is accessible from the menu. See ([algorithms](algorithms.md)).
 3. if valve regulation is selected, you can set the _VTherm_ to dormant (sleep) mode. The dormant mode is specific to this type of thermostat and allows you to turn off the _VTherm_ while keeping the valve fully 100% open. There are two ways to activate the dormant mode:
-   1. either with the [VTherm UI Card](additions.md#versatile-thermostat-ui-card) by pressing the 'Zzz' button mode,
+
+   > [!NOTE]
+   > The dormant mode (`sleep` / `Zzz`) requires a card compatible with Versatile Thermostat, such as the [Versatile Thermostat UI Card](additions.md#the-versatile-thermostat-ui-card). The default Home Assistant thermostat (climate) card is not supported: it lists `sleep` in `hvac_modes` but cannot select it (`climate.set_hvac_mode` rejects `sleep`, which is not a standard HA `HVACMode`).
+
+   1. either with the [VTherm UI Card](additions.md#the-versatile-thermostat-ui-card) by pressing the 'Zzz' button mode,
    2. or by calling an action named `service_set_hvac_mode_sleep`. See [Actions](reference.md#actions-services)
 
 ## Follow Underlying Temperature Changes
 
-Some users want to continue using their equipment as before (without _VTherm_). For example, you might want to use the remote control of your _PAC_ or turn the knob on your _TRV_.
-If you are in this case, an entity has been added to the _VTherm_ device called `Follow underlying temp changes`:
+> [!IMPORTANT]
+> The [`vtherm_follow_device_changes`](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_follow_device_changes) plugin follows temperature changes on the underlying device. It adds a switch to each `over_climate` thermostat with dedicated plugin settings or covered by the plugin’s global settings. Global settings provide defaults; they do not have a master switch.
 
-![Track temperature changes](images/entity-follow-under-temp-change.png)
+> ![Tip](images/tips.png) _*Physical remote control*_
+> If you want to use a separate physical thermostat (a wall thermostat for example) as a remote control for a _VTherm_, see the [VTherm climate replication](https://www.versatile-thermostat.org/en/plugins/#jmcollin78/vtherm_climate_replication) plugin.
 
-When this entity is 'On', all temperature or state changes made directly on the underlying equipment are reflected in _VTherm_.
+## Next Step
 
-Be careful, if you use this feature, your equipment is now controlled in two ways: _VTherm_ and directly by you. The commands might be contradictory, which could lead to confusion about the equipment's state. _VTherm_ is equipped with a delay mechanism that prevents loops: the user gives a setpoint, which is captured by _VTherm_ and changes the setpoint, ... This delay may cause the change made directly on the equipment to be ignored if these changes are too close together in time.
-
-Some equipment (like Daikin, for example) changes state by itself. If the checkbox is checked, it may turn off the _VTherm_ when that's not what you intended.
-That's why it's better not to use it. It generates a lot of confusion and many support requests.
+- With self-regulation by direct valve control: configure the [valve regulation](self-regulation.md#self-regulation-by-direct-valve-control), then the [TPI coefficients](algorithms.md#configuring-the-tpi-algorithm-coefficients).
+- Without direct valve control: adjust the [self-regulation](self-regulation.md#other-self-regulation) if needed, then go to the [presets](feature-presets.md) ("Presets" menu).
